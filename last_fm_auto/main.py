@@ -198,6 +198,8 @@ def main():
         log.error(str(e))
         sys.exit(1)
 
+    log.info("Last.fm API premium mode (LAST_FM_API_PREMIUM) is %s.", config.LAST_FM_API_PREMIUM)
+
     pipeline_inst = pipeline.TrackPipeline.from_default_config(
         searchable_tracks=SEARCHABLE_TRACKS
     )

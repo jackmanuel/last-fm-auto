@@ -113,6 +113,9 @@ def main():
     )
     args = parser.parse_args()
 
+    if not config.LAST_FM_API_PREMIUM:
+        parser.error("Fetching Last.fm search results requires LAST_FM_API_PREMIUM=True.")
+
     try:
         df = pd.read_csv(args.input_csv)
     except FileNotFoundError:

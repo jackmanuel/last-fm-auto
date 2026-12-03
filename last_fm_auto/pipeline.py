@@ -78,6 +78,9 @@ class TrackPipeline:
 
     def _find_best_match_from_api(self, track: str, artist: Optional[str] = None) -> Optional[Dict]:
         """Search Last.fm API with error handling and stats tracking"""
+        if not config.LAST_FM_API_PREMIUM:
+            return None
+
         try:
             search_query = f"{artist} - {track}" if artist else track
             log.info(f'Searching Last.fm with query: "{search_query}"')

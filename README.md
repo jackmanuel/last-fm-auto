@@ -63,6 +63,7 @@ Setup was verified with Python 3.13. A virtual environment is recommended.
     LAST_FM_API_KEY="your_api_key"
     LAST_FM_API_SECRET="your_api_secret"
     LAST_FM_SESSION_KEY=""
+    LAST_FM_API_PREMIUM="False"
     DATABASE_PATH="C:/path/to/your/database.db"
     SCROBBLE_MODE="guild"
     GUILD_ID="your_discord_guild_id"
@@ -71,6 +72,8 @@ Setup was verified with Python 3.13. A virtual environment is recommended.
     Guild mode is the default when `SCROBBLE_MODE` is omitted. It requires `GUILD_ID` and only reads plays from that Discord server.
 
     
+    With `LAST_FM_API_PREMIUM=False` (the default), the scrobbler matches tracks locally and still sends scrobbles and Now Playing updates for local matches. Set `LAST_FM_API_PREMIUM=True` for a Pro API key to enable Last.fm track search and album lookup. The evaluation script that fetches Last.fm search results also requires this setting.
+
     **Setting Up Last.fm Session Key**
 
     To scrobble tracks to Last.fm, authorize the application once using Last.fm's desktop authentication flow.

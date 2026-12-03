@@ -46,6 +46,7 @@ evaluation/data/last_fm_search_results_*.json
 # Ignore large data files
 evaluation/data/*.csv
 data/*.csv
+/data/Old CSVs/
 
 # Ignore logs
 logs/

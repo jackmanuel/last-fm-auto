@@ -17,7 +17,7 @@ def build_searchable_tracks(csv_paths, json_path):
     1. Check if the output JSON file already exists. If so, it will do nothing.
     2. Read a list of CSV files.
     3. Combine them and filter for tracks with words starting or ending with an apostrophe.
-    4. Remove duplicate tracks.
+    4. Remove duplicate title–artist pairs.
     5. Save the result to the specified JSON file.
     
     Args:
@@ -60,7 +60,7 @@ def build_searchable_tracks(csv_paths, json_path):
     mask = combined_df['Track'].str.contains(regex_pattern, regex=True, na=False)
     filtered_df = combined_df[mask]
 
-    unique_filtered_df = filtered_df.drop_duplicates(subset=['Track'], keep='first')
+    unique_filtered_df = filtered_df.drop_duplicates(subset=['Track', 'Artist'], keep='first')
 
     searchable_list = unique_filtered_df[['Track', 'Artist']].rename(
         columns={'Track': 'track', 'Artist': 'artist'}

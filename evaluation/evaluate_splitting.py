@@ -6,7 +6,7 @@ import argparse
 import json
 import re
 import itertools
-from thefuzz import process
+from rapidfuzz import process, utils
 from last_fm_auto.preprocessing import ARTIST_LIST, DASH_SEPARATOR_PATTERN, expand_abbreviations
 
 _ARTIST_MATCH_CACHE = {}
@@ -14,7 +14,9 @@ _ARTIST_MATCH_CACHE = {}
 def extract_artist_match(artist_candidate, artist_list):
     """Caches repeated fuzzy artist lookups during grid search."""
     if artist_candidate not in _ARTIST_MATCH_CACHE:
-        _ARTIST_MATCH_CACHE[artist_candidate] = process.extractOne(artist_candidate, artist_list)
+        _ARTIST_MATCH_CACHE[artist_candidate] = process.extractOne(
+            artist_candidate, artist_list, processor=utils.default_process
+        )
     return _ARTIST_MATCH_CACHE[artist_candidate]
 
 def testable_split_artist_track(query, artist_list, threshold, length_ratio_threshold, penalty_factor):

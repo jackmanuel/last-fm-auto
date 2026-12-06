@@ -5,7 +5,7 @@ This module centralizes the algorithm for choosing the best track from a list
 of candidates based on similarity and popularity, ensuring that both the main
 pipeline and the evaluation scripts use the same logic.
 """
-from thefuzz import fuzz
+from rapidfuzz import fuzz, utils
 from .logger import log
 
 def _print_track_info(i, track, similarity_score, score):
@@ -38,7 +38,7 @@ def calculate_similarity(
     query: str, 
     track_name: str, 
     artist_name: str
-) -> int:
+) -> float:
     """
     Calculates a robust similarity score using a simple, two-pronged approach.
     """
@@ -46,11 +46,11 @@ def calculate_similarity(
         return 0
 
     # Score for a query that might just be the title
-    title_match_score = fuzz.token_sort_ratio(query, track_name)
+    title_match_score = fuzz.token_sort_ratio(query, track_name, processor=utils.default_process)
     
     # Score for a query that contains both artist and track name
     combined_string = f"{artist_name} {track_name}"
-    combined_match_score = fuzz.token_sort_ratio(query, combined_string)
+    combined_match_score = fuzz.token_sort_ratio(query, combined_string, processor=utils.default_process)
  
     return max(title_match_score, combined_match_score)
 

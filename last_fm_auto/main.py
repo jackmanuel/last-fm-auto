@@ -13,11 +13,16 @@ from . import config
 from . import pipeline
 from . import lastfm_client
 from . import preprocessing
+from .local_db import LocalTrackDB
 from .logger import log
 
-# Load the searchable tracks once when the module is initialized
-searchable_tracks_data = preprocessing._load_json_list(config.LOCAL_TRACKS_FILE, "Searchable Tracks")
-SEARCHABLE_TRACKS: List[Dict[Any, Any]] = searchable_tracks_data if isinstance(searchable_tracks_data, list) else []
+# Load local SQLite track DB if present; otherwise fall back to legacy JSON list
+LOCAL_DB: LocalTrackDB | None = LocalTrackDB(config.LOCAL_DB_FILE) if config.LOCAL_DB_FILE.exists() else None
+if LOCAL_DB is None:
+    searchable_tracks_data = preprocessing._load_json_list(config.LOCAL_TRACKS_FILE, "Searchable Tracks")
+    SEARCHABLE_TRACKS: List[Dict[Any, Any]] = searchable_tracks_data if isinstance(searchable_tracks_data, list) else []
+else:
+    SEARCHABLE_TRACKS = []
 
 # --- Database Interaction ---
 
@@ -201,7 +206,8 @@ def main():
     log.info("Last.fm API premium mode (LAST_FM_API_PREMIUM) is %s.", config.LAST_FM_API_PREMIUM)
 
     pipeline_inst = pipeline.TrackPipeline.from_default_config(
-        searchable_tracks=SEARCHABLE_TRACKS
+        searchable_tracks=SEARCHABLE_TRACKS,
+        local_db=LOCAL_DB,
     )
 
     if args.run_once:

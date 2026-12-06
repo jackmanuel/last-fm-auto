@@ -3,30 +3,47 @@
 Orchestrates the track matching pipeline, coordinating local and remote search strategies.
 """
 from typing import Optional, Dict, List
-from thefuzz import fuzz
+from rapidfuzz import fuzz, utils
 from . import lastfm_client
 from . import scoring
 from . import preprocessing
 from . import config
+from .local_db import LocalTrackDB
 from .logger import log
 
 class TrackPipeline:
     """Orchestrates the track matching pipeline with configurable strategies"""
     
-    def __init__(self, config: Dict, searchable_tracks: List[Dict]):
+    def __init__(
+        self,
+        config: Dict,
+        searchable_tracks: Optional[List[Dict]] = None,
+        local_db: Optional[LocalTrackDB] = None,
+    ):
         self.config = config
-        self.searchable_tracks = searchable_tracks
+        self.searchable_tracks = searchable_tracks or []
+        self.local_db = local_db
 
     @classmethod
-    def from_default_config(cls, searchable_tracks: List[Dict]):
+    def from_default_config(
+        cls,
+        searchable_tracks: Optional[List[Dict]] = None,
+        local_db: Optional[LocalTrackDB] = None,
+    ):
         """Creates a TrackPipeline instance using default app configuration."""
         pipeline_config = {
             'LOCAL_SIMILARITY_THRESHOLD': config.LOCAL_SIMILARITY_THRESHOLD,
+            'LOCAL_WEIGHT_SIMILARITY': config.LOCAL_WEIGHT_SIMILARITY,
+            'LOCAL_WEIGHT_POPULARITY': config.LOCAL_WEIGHT_POPULARITY,
             'WEIGHT_SIMILARITY': config.WEIGHT_SIMILARITY,
             'WEIGHT_POPULARITY': config.WEIGHT_POPULARITY,
             'POPULARITY_THRESHOLD': config.POPULARITY_THRESHOLD
         }
-        return cls(config=pipeline_config, searchable_tracks=searchable_tracks)
+        return cls(
+            config=pipeline_config,
+            searchable_tracks=searchable_tracks,
+            local_db=local_db,
+        )
 
     def _is_youtube_url(self, query: str) -> bool:
         """
@@ -36,13 +53,37 @@ class TrackPipeline:
         return 'youtube.com' in query.lower() or 'youtu.be' in query.lower()
 
     def find_match_in_local_db(self, track: str, artist: Optional[str] = None, verbose: bool = True) -> Optional[Dict]:
-        """Searches for the best matching track in the local searchable_tracks.json."""
-        best_match = None
-        max_similarity = 0
-        
+        """Searches for the best matching track in the local SQLite DB (or legacy track list)."""
         query_for_log = f"{artist} - {track}" if artist else track
         if verbose:
             log.info(f'Searching local DB for query: "{query_for_log}"')
+
+        threshold = self.config.get('LOCAL_SIMILARITY_THRESHOLD', config.LOCAL_SIMILARITY_THRESHOLD)
+
+        if self.local_db is not None:
+            db_match = self.local_db.search(
+                track=track,
+                artist=artist,
+                min_similarity=threshold,
+                weight_similarity=self.config.get('LOCAL_WEIGHT_SIMILARITY', config.LOCAL_WEIGHT_SIMILARITY),
+                weight_popularity=self.config.get('LOCAL_WEIGHT_POPULARITY', config.LOCAL_WEIGHT_POPULARITY),
+            )
+            if db_match:
+                result = {"name": db_match["name"], "artist": db_match["artist"]}
+                if db_match.get("album"):
+                    result["album"] = db_match["album"]
+                log.info(
+                    f"Found suitable track in local DB for '{query_for_log}': "
+                    f"'{result['name']}', '{result['artist']}' "
+                    f"(Similarity: {db_match['similarity']:.2f}%, Scrobbles: {db_match.get('scrobble_count', 1)})"
+                )
+                return result
+            if verbose:
+                log.info(f"No suitable match found for '{query_for_log}' locally.")
+            return None
+
+        best_match = None
+        max_similarity = 0.0
 
         for track_info in self.searchable_tracks:
             local_track_title = track_info.get("track")
@@ -52,8 +93,8 @@ class TrackPipeline:
 
             if artist:
                 # If we have a split query, match artist and track separately
-                artist_similarity = fuzz.ratio(artist, local_track_artist)
-                track_similarity = fuzz.ratio(track, local_track_title)
+                artist_similarity = fuzz.ratio(artist, local_track_artist, processor=utils.default_process)
+                track_similarity = fuzz.ratio(track, local_track_title, processor=utils.default_process)
                 # Combine scores (giving more weight to track)
                 similarity = (0.4 * artist_similarity) + (0.6 * track_similarity)
             else:
@@ -63,8 +104,10 @@ class TrackPipeline:
             if similarity > max_similarity:
                 max_similarity = similarity
                 best_match = {"name": local_track_title, "artist": local_track_artist}
+                if track_info.get("album"):
+                    best_match["album"] = track_info["album"]
 
-        if best_match and max_similarity >= config.LOCAL_SIMILARITY_THRESHOLD:
+        if best_match and max_similarity >= threshold:
             log.info(
                 f"Found suitable track in local DB for '{query_for_log}': "
                 f"'{best_match['name']}', '{best_match['artist']}' "
@@ -218,9 +261,53 @@ class TrackPipeline:
         verbose: bool = True
     ) -> Optional[Dict]:
         """
-        Main pipeline entry point. Cleans inputs and tries multiple strategies
-        to find the best possible track match.
+        Main pipeline entry point. Checks persistent query_cache first, then
+        cleans inputs and tries multiple strategies to find the best track match.
         """
+        if self.local_db is not None:
+            cache_hit, cached_match = self.local_db.get_cached_match(original_query, resolved_title)
+            if cache_hit:
+                if cached_match is None:
+                    log.info(f"Query cache hit (explicit no_match) for '{original_query or resolved_title}'.")
+                    return None
+                tag = "manual" if cached_match.get("is_manual") else "auto"
+                log.info(
+                    f"Query cache hit ({tag}) for '{original_query or resolved_title}': "
+                    f"'{cached_match['name']}', '{cached_match['artist']}'"
+                )
+                result = {"name": cached_match["name"], "artist": cached_match["artist"]}
+                if cached_match.get("album"):
+                    result["album"] = cached_match["album"]
+                return result
+
+        match = self._execute_uncached(
+            original_query=original_query,
+            resolved_title=resolved_title,
+            youtube_channel=youtube_channel,
+            verbose=verbose,
+        )
+
+        if match and self.local_db is not None:
+            cache_query = original_query or resolved_title
+            if cache_query:
+                self.local_db.upsert_cached_match(
+                    query=cache_query,
+                    track=match.get("name"),
+                    artist=match.get("artist"),
+                    album=match.get("album", ""),
+                    source="local",
+                    is_manual=False,
+                )
+
+        return match
+
+    def _execute_uncached(
+        self,
+        original_query: str,
+        resolved_title: str,
+        youtube_channel: Optional[str] = None,
+        verbose: bool = True
+    ) -> Optional[Dict]:
         is_youtube_url = self._is_youtube_url(original_query)
 
         channel_artist_hint = None

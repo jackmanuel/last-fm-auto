@@ -1,0 +1,654 @@
+# last_fm_auto/local_db.py
+"""
+SQLite-backed local track database and persistent query-to-match cache.
+
+Provides:
+- Fast indexed & FTS5 local track matching with RapidFuzz and log1p(scrobble_count) tiebreaking.
+- A persistent query_cache table supporting automatic caching and manual overrides/rejections.
+"""
+from __future__ import annotations
+
+import csv
+import math
+import re
+import sqlite3
+from collections import Counter
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import parse_qs, urlparse
+
+from rapidfuzz import fuzz, process, utils
+
+from .logger import log
+
+# Never use bot scrobble history dumps as canonical track/artist sources.
+EXCLUDED_CSV_NAMES = {
+    "cannonical_scrobble_history.csv",
+    "canonical_scrobble_history.csv",
+}
+
+_YOUTUBE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+_FTS_TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
+
+
+def normalize_text(value: str | None) -> str:
+    """Lowercases and collapses whitespace for canonical key normalization."""
+    if not value:
+        return ""
+    return re.sub(r"\s+", " ", str(value).strip().casefold())
+
+
+def extract_youtube_video_id(value: str) -> Optional[str]:
+    """Extracts an 11-character YouTube video ID from common YouTube URL formats."""
+    if not value:
+        return None
+    text = value.strip()
+    if "youtube.com" not in text.lower() and "youtu.be" not in text.lower():
+        return None
+    try:
+        parsed = urlparse(text)
+    except ValueError:
+        return None
+
+    host = (parsed.netloc or "").lower()
+    if "youtu.be" in host:
+        vid = parsed.path.lstrip("/").split("/")[0]
+        return vid if _YOUTUBE_ID_RE.match(vid) else None
+
+    if "youtube.com" in host:
+        qs = parse_qs(parsed.query)
+        if "v" in qs and qs["v"]:
+            vid = qs["v"][0]
+            return vid if _YOUTUBE_ID_RE.match(vid) else None
+        path_parts = [p for p in parsed.path.split("/") if p]
+        if len(path_parts) >= 2 and path_parts[0] in ("shorts", "embed", "live", "v"):
+            vid = path_parts[1]
+            return vid if _YOUTUBE_ID_RE.match(vid) else None
+
+    return None
+
+
+def normalize_cache_key(query: str) -> str:
+    """Normalizes a raw query or YouTube URL into a stable query_cache key."""
+    yt_id = extract_youtube_video_id(query)
+    if yt_id:
+        return f"yt:{yt_id}"
+    return normalize_text(query)
+
+
+def discover_source_csvs(data_dir: Path | str) -> List[Path]:
+    """
+    Discovers canonical Last.fm export CSVs in ``data_dir``.
+    Explicitly excludes bot scrobble history dumps such as
+    ``cannonical_scrobble_history.csv``.
+    """
+    base = Path(data_dir)
+    if not base.is_dir():
+        return []
+
+    csvs = sorted(base.glob("lastfmstats-*.csv"))
+    return [p for p in csvs if p.name.casefold() not in EXCLUDED_CSV_NAMES]
+
+
+def _pick_best_candidate(
+    candidates: List[Tuple[Dict[str, Any], float]],
+    min_similarity: float,
+    weight_similarity: float,
+    weight_popularity: float,
+) -> Optional[Dict[str, Any]]:
+    """
+    Ranks eligible candidates (similarity >= min_similarity) using a weighted sum
+    of normalized similarity and log1p(scrobble_count).
+    """
+    eligible = [(rec, sim) for rec, sim in candidates if sim >= min_similarity]
+    if not eligible:
+        return None
+
+    if weight_popularity <= 0.0:
+        best_rec, best_sim = max(eligible, key=lambda item: item[1])
+    else:
+        log_pops = [math.log1p(max(0, int(rec.get("scrobble_count", 1)))) for rec, _ in eligible]
+        max_log_pop = max(log_pops) if log_pops else 0.0
+
+        best_rec = None
+        best_sim = 0.0
+        best_score = -1.0
+        for (rec, sim), lp in zip(eligible, log_pops):
+            norm_sim = sim / 100.0
+            norm_pop = (lp / max_log_pop) if max_log_pop > 0 else 0.0
+            score = (weight_similarity * norm_sim) + (weight_popularity * norm_pop)
+            if score > best_score:
+                best_score = score
+                best_rec = rec
+                best_sim = sim
+
+    if best_rec is None:
+        return None
+
+    result: Dict[str, Any] = {
+        "name": best_rec["track"],
+        "artist": best_rec["artist"],
+        "similarity": best_sim,
+        "scrobble_count": best_rec.get("scrobble_count", 1),
+    }
+    album = best_rec.get("album")
+    if album:
+        result["album"] = album
+    return result
+
+
+class LocalTrackDB:
+    """SQLite-backed local track catalog and persistent query match cache."""
+
+    def __init__(self, db_path: Path | str):
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._unique_artists_cache: Optional[List[str]] = None
+        self._fallback_rows_cache: Optional[List[Dict[str, Any]]] = None
+        self._fallback_combined_cache: Optional[List[str]] = None
+        self._fallback_tracks_cache: Optional[List[str]] = None
+        self._init_schema()
+
+    @contextmanager
+    def _connect(self):
+        conn = sqlite3.connect(str(self.db_path), timeout=20.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+        finally:
+            conn.close()
+
+    def _init_schema(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS tracks (
+                    id INTEGER PRIMARY KEY,
+                    track TEXT NOT NULL,
+                    artist TEXT NOT NULL,
+                    album TEXT NOT NULL DEFAULT '',
+                    track_norm TEXT NOT NULL,
+                    artist_norm TEXT NOT NULL,
+                    scrobble_count INTEGER NOT NULL DEFAULT 1,
+                    UNIQUE(track_norm, artist_norm)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_tracks_artist_norm ON tracks(artist_norm);
+                CREATE INDEX IF NOT EXISTS idx_tracks_track_norm ON tracks(track_norm);
+
+                CREATE VIRTUAL TABLE IF NOT EXISTS tracks_fts USING fts5(
+                    track,
+                    artist,
+                    content='tracks',
+                    content_rowid='id',
+                    tokenize='unicode61 remove_diacritics 2'
+                );
+
+                CREATE TABLE IF NOT EXISTS query_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    raw_query TEXT NOT NULL,
+                    track TEXT,
+                    artist TEXT,
+                    album TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL,
+                    is_manual INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+
+    def _invalidate_memory_caches(self) -> None:
+        self._unique_artists_cache = None
+        self._fallback_rows_cache = None
+        self._fallback_combined_cache = None
+        self._fallback_tracks_cache = None
+
+    def track_count(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) FROM tracks").fetchone()
+            return int(row[0]) if row else 0
+
+    def artist_count(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute("SELECT COUNT(DISTINCT artist_norm) FROM tracks").fetchone()
+            return int(row[0]) if row else 0
+
+    def cache_count(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) FROM query_cache").fetchone()
+            return int(row[0]) if row else 0
+
+    def build_from_csvs(self, csv_paths: Iterable[Path | str]) -> Dict[str, int]:
+        """
+        Rebuilds the ``tracks`` and ``tracks_fts`` tables from semicolon-delimited
+        Last.fm export CSVs while preserving all entries in ``query_cache``.
+        """
+        counts: Counter[Tuple[str, str]] = Counter()
+        canonical: Dict[Tuple[str, str], Tuple[str, str]] = {}
+        album_counts: Dict[Tuple[str, str], Counter[str]] = {}
+        total_rows = 0
+        files_used = 0
+
+        for raw_path in csv_paths:
+            path = Path(raw_path)
+            if path.name.casefold() in EXCLUDED_CSV_NAMES:
+                log.warning(f"Skipping excluded CSV file: {path.name}")
+                continue
+            if not path.is_file():
+                log.warning(f"Source CSV not found: {path}")
+                continue
+
+            files_used += 1
+            with open(path, "r", encoding="utf-8-sig", errors="replace", newline="") as f:
+                reader = csv.DictReader(f, delimiter=";")
+                if not reader.fieldnames or "Track" not in reader.fieldnames or "Artist" not in reader.fieldnames:
+                    log.warning(f"CSV '{path.name}' is missing 'Track' or 'Artist' columns; skipping.")
+                    continue
+                for row in reader:
+                    total_rows += 1
+                    track = (row.get("Track") or "").strip()
+                    artist = (row.get("Artist") or "").strip()
+                    album = (row.get("Album") or "").strip()
+                    if not track or not artist:
+                        continue
+
+                    key = (normalize_text(track), normalize_text(artist))
+                    counts[key] += 1
+                    if key not in canonical:
+                        canonical[key] = (track, artist)
+                    if album:
+                        if key not in album_counts:
+                            album_counts[key] = Counter()
+                        album_counts[key][album] += 1
+
+        records = []
+        for (track_norm, artist_norm), scrobble_count in counts.items():
+            track_name, artist_name = canonical[(track_norm, artist_norm)]
+            alb_counter = album_counts.get((track_norm, artist_norm))
+            best_album = alb_counter.most_common(1)[0][0] if alb_counter else ""
+            records.append(
+                (track_name, artist_name, best_album, track_norm, artist_norm, scrobble_count)
+            )
+
+        with self._connect() as conn:
+            conn.execute("DELETE FROM tracks")
+            conn.executemany(
+                """
+                INSERT INTO tracks (track, artist, album, track_norm, artist_norm, scrobble_count)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                records,
+            )
+            conn.execute("INSERT INTO tracks_fts(tracks_fts) VALUES('rebuild')")
+            conn.commit()
+
+        self._invalidate_memory_caches()
+        return {
+            "files_used": files_used,
+            "total_rows": total_rows,
+            "unique_tracks": len(records),
+            "unique_artists": self.artist_count(),
+        }
+
+    def add_track(
+        self,
+        track: str,
+        artist: str,
+        album: str = "",
+        scrobble_count: int = 1,
+    ) -> bool:
+        """
+        Inserts or updates a single track in the local DB and refreshes FTS5.
+        Returns True if a new track was inserted, False if an existing track was updated.
+        """
+        track_clean = track.strip()
+        artist_clean = artist.strip()
+        album_clean = (album or "").strip()
+        track_norm = normalize_text(track_clean)
+        artist_norm = normalize_text(artist_clean)
+        if not track_norm or not artist_norm:
+            raise ValueError("Track and artist must be non-empty.")
+
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT id, album, scrobble_count FROM tracks WHERE track_norm = ? AND artist_norm = ?",
+                (track_norm, artist_norm),
+            ).fetchone()
+
+            if existing:
+                new_album = album_clean or existing["album"]
+                new_count = max(int(existing["scrobble_count"]), int(scrobble_count))
+                conn.execute(
+                    "UPDATE tracks SET track = ?, artist = ?, album = ?, scrobble_count = ? WHERE id = ?",
+                    (track_clean, artist_clean, new_album, new_count, existing["id"]),
+                )
+                inserted = False
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO tracks (track, artist, album, track_norm, artist_norm, scrobble_count)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (track_clean, artist_clean, album_clean, track_norm, artist_norm, max(1, int(scrobble_count))),
+                )
+                inserted = True
+
+            conn.execute("INSERT INTO tracks_fts(tracks_fts) VALUES('rebuild')")
+            conn.commit()
+
+        self._invalidate_memory_caches()
+        return inserted
+
+    # --- Query Cache Methods ---
+
+    def get_cached_match(
+        self,
+        query: str,
+        resolved_title: Optional[str] = None,
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """
+        Looks up a cached match in ``query_cache``.
+        Returns ``(hit, match_dict_or_None)`` where ``(True, None)`` indicates an
+        explicit cached ``no_match`` rejection.
+        """
+        keys_to_try = []
+        if query:
+            k = normalize_cache_key(query)
+            if k:
+                keys_to_try.append(k)
+        if resolved_title:
+            k_res = normalize_cache_key(resolved_title)
+            if k_res and k_res not in keys_to_try:
+                keys_to_try.append(k_res)
+
+        if not keys_to_try:
+            return False, None
+
+        with self._connect() as conn:
+            for key in keys_to_try:
+                row = conn.execute(
+                    "SELECT track, artist, album, source, is_manual FROM query_cache WHERE cache_key = ?",
+                    (key,),
+                ).fetchone()
+                if row is not None:
+                    if row["source"] == "no_match" or not row["track"] or not row["artist"]:
+                        return True, None
+                    result: Dict[str, Any] = {
+                        "name": row["track"],
+                        "artist": row["artist"],
+                        "cached": True,
+                        "is_manual": bool(row["is_manual"]),
+                    }
+                    if row["album"]:
+                        result["album"] = row["album"]
+                    return True, result
+
+        return False, None
+
+    def upsert_cached_match(
+        self,
+        query: str,
+        track: Optional[str],
+        artist: Optional[str],
+        album: str = "",
+        source: str = "local",
+        is_manual: bool = False,
+        overwrite_manual: bool = False,
+    ) -> bool:
+        """
+        Stores a query -> match mapping in ``query_cache``.
+        Automatic writes (is_manual=False) never overwrite existing manual overrides
+        unless overwrite_manual=True.
+        Returns True if the row was written, False if skipped to protect a manual override.
+        """
+        cache_key = normalize_cache_key(query)
+        if not cache_key:
+            return False
+
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT is_manual FROM query_cache WHERE cache_key = ?",
+                (cache_key,),
+            ).fetchone()
+            if existing and existing["is_manual"] and not is_manual and not overwrite_manual:
+                return False
+
+            conn.execute(
+                """
+                INSERT INTO query_cache (cache_key, raw_query, track, artist, album, source, is_manual, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    raw_query = excluded.raw_query,
+                    track = excluded.track,
+                    artist = excluded.artist,
+                    album = excluded.album,
+                    source = excluded.source,
+                    is_manual = excluded.is_manual,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    cache_key,
+                    query.strip(),
+                    track.strip() if track else None,
+                    artist.strip() if artist else None,
+                    (album or "").strip(),
+                    source,
+                    1 if is_manual else 0,
+                    now,
+                ),
+            )
+            conn.commit()
+        return True
+
+    def delete_cached_match(self, query: str) -> bool:
+        """Deletes a cached query entry by raw query or normalized key."""
+        cache_key = normalize_cache_key(query)
+        if not cache_key:
+            return False
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM query_cache WHERE cache_key = ?", (cache_key,))
+            conn.commit()
+            return cur.rowcount > 0
+
+    def list_cached_matches(self, manual_only: bool = False, limit: int = 100) -> List[Dict[str, Any]]:
+        """Lists entries in ``query_cache``, most recently updated first."""
+        sql = "SELECT * FROM query_cache"
+        params: List[Any] = []
+        if manual_only:
+            sql += " WHERE is_manual = 1"
+        sql += " ORDER BY updated_at DESC LIMIT ?"
+        params.append(limit)
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+            return [dict(r) for r in rows]
+
+    # --- Search Methods ---
+
+    def _get_unique_artists(self) -> List[str]:
+        if self._unique_artists_cache is None:
+            with self._connect() as conn:
+                rows = conn.execute("SELECT DISTINCT artist_norm FROM tracks").fetchall()
+                self._unique_artists_cache = [r[0] for r in rows]
+        return self._unique_artists_cache
+
+    def _ensure_fallback_cache(self) -> None:
+        if self._fallback_rows_cache is not None:
+            return
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT track, artist, album, track_norm, artist_norm, scrobble_count FROM tracks"
+            ).fetchall()
+            records = [dict(r) for r in rows]
+        self._fallback_rows_cache = records
+        self._fallback_tracks_cache = [r["track_norm"] for r in records]
+        self._fallback_combined_cache = [f"{r['artist_norm']} {r['track_norm']}" for r in records]
+
+    def search(
+        self,
+        track: str,
+        artist: Optional[str] = None,
+        min_similarity: float = 80.0,
+        weight_similarity: float = 0.80,
+        weight_popularity: float = 0.20,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Searches the SQLite track catalog using tiered filtering + RapidFuzz
+        and log1p(scrobble_count) tiebreaking.
+        """
+        q_track_norm = normalize_text(track)
+        if not q_track_norm:
+            return None
+
+        if artist:
+            return self._search_split(
+                q_track_norm=q_track_norm,
+                q_artist_norm=normalize_text(artist),
+                min_similarity=min_similarity,
+                weight_similarity=weight_similarity,
+                weight_popularity=weight_popularity,
+            )
+
+        return self._search_unsplit(
+            q_raw=track,
+            q_norm=q_track_norm,
+            min_similarity=min_similarity,
+            weight_similarity=weight_similarity,
+            weight_popularity=weight_popularity,
+        )
+
+    def _search_split(
+        self,
+        q_track_norm: str,
+        q_artist_norm: str,
+        min_similarity: float,
+        weight_similarity: float,
+        weight_popularity: float,
+    ) -> Optional[Dict[str, Any]]:
+        # Tier 1: Exact normalized artist lookup (<1 ms)
+        with self._connect() as conn:
+            exact_rows = conn.execute(
+                "SELECT track, artist, album, track_norm, artist_norm, scrobble_count FROM tracks WHERE artist_norm = ?",
+                (q_artist_norm,),
+            ).fetchall()
+
+        if exact_rows:
+            cands = []
+            for r in exact_rows:
+                rec = dict(r)
+                t_sim = fuzz.ratio(q_track_norm, rec["track_norm"])
+                sim = 0.4 * 100.0 + 0.6 * t_sim
+                cands.append((rec, sim))
+            match = _pick_best_candidate(cands, min_similarity, weight_similarity, weight_popularity)
+            if match:
+                return match
+
+        # Tier 2: Fuzzy artist lookup across unique artists (~25 ms)
+        unique_artists = self._get_unique_artists()
+        if not unique_artists:
+            return None
+
+        top_artists = process.extract(
+            q_artist_norm,
+            unique_artists,
+            scorer=fuzz.WRatio,
+            limit=5,
+            score_cutoff=75,
+        )
+        if not top_artists:
+            return None
+
+        art_scores = {art_key: float(score) for art_key, score, _ in top_artists}
+        placeholders = ",".join("?" * len(art_scores))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT track, artist, album, track_norm, artist_norm, scrobble_count FROM tracks WHERE artist_norm IN ({placeholders})",
+                list(art_scores.keys()),
+            ).fetchall()
+
+        cands = []
+        for r in rows:
+            rec = dict(r)
+            a_sim = art_scores.get(rec["artist_norm"], 0.0)
+            t_sim = fuzz.ratio(q_track_norm, rec["track_norm"])
+            sim = 0.4 * a_sim + 0.6 * t_sim
+            cands.append((rec, sim))
+
+        return _pick_best_candidate(cands, min_similarity, weight_similarity, weight_popularity)
+
+    def _search_unsplit(
+        self,
+        q_raw: str,
+        q_norm: str,
+        min_similarity: float,
+        weight_similarity: float,
+        weight_popularity: float,
+    ) -> Optional[Dict[str, Any]]:
+        # Tier 1: SQLite FTS5 BM25 pre-filter
+        tokens = [tok for tok in _FTS_TOKEN_RE.findall(q_raw) if len(tok) >= 2]
+        if tokens:
+            fts_query = " OR ".join(f'"{tok}"*' for tok in tokens[:12])
+            try:
+                with self._connect() as conn:
+                    rows = conn.execute(
+                        """
+                        SELECT t.track, t.artist, t.album, t.track_norm, t.artist_norm, t.scrobble_count
+                        FROM tracks_fts f
+                        JOIN tracks t ON t.id = f.rowid
+                        WHERE tracks_fts MATCH ?
+                        ORDER BY bm25(tracks_fts)
+                        LIMIT 100
+                        """,
+                        (fts_query,),
+                    ).fetchall()
+            except sqlite3.OperationalError:
+                rows = []
+
+            if rows:
+                cands = []
+                for r in rows:
+                    rec = dict(r)
+                    s1 = fuzz.token_sort_ratio(q_norm, rec["track_norm"], processor=utils.default_process)
+                    s2 = fuzz.token_sort_ratio(
+                        q_norm,
+                        f"{rec['artist_norm']} {rec['track_norm']}",
+                        processor=utils.default_process,
+                    )
+                    cands.append((rec, max(s1, s2)))
+                match = _pick_best_candidate(cands, min_similarity, weight_similarity, weight_popularity)
+                if match:
+                    return match
+
+        # Tier 2: Full-catalog RapidFuzz C++ fallback (handles typos / punctuation / non-ASCII)
+        self._ensure_fallback_cache()
+        if not self._fallback_rows_cache:
+            return None
+
+        best_by_idx: Dict[int, float] = {}
+        for _, score, idx in process.extract(
+            q_norm,
+            self._fallback_combined_cache,
+            scorer=fuzz.token_sort_ratio,
+            processor=utils.default_process,
+            limit=25,
+            score_cutoff=min_similarity,
+        ):
+            best_by_idx[idx] = max(best_by_idx.get(idx, 0.0), float(score))
+
+        for _, score, idx in process.extract(
+            q_norm,
+            self._fallback_tracks_cache,
+            scorer=fuzz.token_sort_ratio,
+            processor=utils.default_process,
+            limit=25,
+            score_cutoff=min_similarity,
+        ):
+            best_by_idx[idx] = max(best_by_idx.get(idx, 0.0), float(score))
+
+        if not best_by_idx:
+            return None
+
+        cands = [(self._fallback_rows_cache[idx], sc) for idx, sc in best_by_idx.items()]
+        return _pick_best_candidate(cands, min_similarity, weight_similarity, weight_popularity)

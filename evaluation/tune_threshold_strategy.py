@@ -15,7 +15,7 @@ import pandas as pd
 import json
 import sys
 import argparse
-from thefuzz import fuzz
+from rapidfuzz import fuzz
 
 # Cleanly import from the installed 'last_fm_auto' package
 from last_fm_auto import preprocessing

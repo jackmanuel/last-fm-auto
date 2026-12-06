@@ -5,7 +5,7 @@ This includes expanding abbreviations and cleaning YouTube titles.
 """
 import re
 import json
-from thefuzz import process, fuzz
+from rapidfuzz import process, fuzz, utils
 from . import config
 from .logger import log
 
@@ -202,6 +202,7 @@ def match_youtube_channel_artist(
         normalized_channel,
         artist_list,
         scorer=fuzz.token_sort_ratio,
+        processor=utils.default_process,
         limit=2,
     )
     if not matches:
@@ -248,8 +249,10 @@ def split_artist_track(query: str, artist_list: list, threshold: int = 80):
         part1, part2 = parts[0].strip(), parts[1].strip()
         
         # Use process.extractOne to find the best match for each part.
-        match1, score1, *_ = process.extractOne(part1, artist_list)
-        match2, score2, *_ = process.extractOne(part2, artist_list)
+        res1 = process.extractOne(part1, artist_list, processor=utils.default_process)
+        match1, score1 = (res1[0], res1[1]) if res1 else (None, 0)
+        res2 = process.extractOne(part2, artist_list, processor=utils.default_process)
+        match2, score2 = (res2[0], res2[1]) if res2 else (None, 0)
         
         # If one part is a significantly better artist match, use that split.
         if score1 > score2 and score1 >= threshold:
@@ -265,7 +268,7 @@ def split_artist_track(query: str, artist_list: list, threshold: int = 80):
     for i in range(1, len(words)):
         track_candidate = " ".join(words[:i])
         artist_candidate = " ".join(words[i:])
-        result = process.extractOne(artist_candidate, artist_list)
+        result = process.extractOne(artist_candidate, artist_list, processor=utils.default_process)
         if result:
             match, score, *_= result
 

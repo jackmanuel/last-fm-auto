@@ -652,3 +652,86 @@ class LocalTrackDB:
 
         cands = [(self._fallback_rows_cache[idx], sc) for idx, sc in best_by_idx.items()]
         return _pick_best_candidate(cands, min_similarity, weight_similarity, weight_popularity)
+
+    def suggest_candidates(
+        self,
+        query: str,
+        limit: int = 3,
+        min_similarity: float = 55.0,
+    ) -> List[Dict[str, Any]]:
+        """
+        Returns up to ``limit`` closest track candidates from the local DB for
+        interactive selection (e.g. backfill CLI).
+        """
+        q_norm = normalize_text(query)
+        if not q_norm:
+            return []
+
+        scored: Dict[Tuple[str, str], Tuple[Dict[str, Any], float]] = {}
+
+        tokens = [tok for tok in _FTS_TOKEN_RE.findall(query) if len(tok) >= 2]
+        if tokens:
+            fts_query = " OR ".join(f'"{tok}"*' for tok in tokens[:12])
+            try:
+                with self._connect() as conn:
+                    rows = conn.execute(
+                        """
+                        SELECT t.track, t.artist, t.album, t.track_norm, t.artist_norm, t.scrobble_count
+                        FROM tracks_fts f
+                        JOIN tracks t ON t.id = f.rowid
+                        WHERE tracks_fts MATCH ?
+                        ORDER BY bm25(tracks_fts)
+                        LIMIT 100
+                        """,
+                        (fts_query,),
+                    ).fetchall()
+            except sqlite3.OperationalError:
+                rows = []
+
+            for r in rows:
+                rec = dict(r)
+                s1 = fuzz.token_sort_ratio(q_norm, rec["track_norm"], processor=utils.default_process)
+                s2 = fuzz.token_sort_ratio(
+                    q_norm,
+                    f"{rec['artist_norm']} {rec['track_norm']}",
+                    processor=utils.default_process,
+                )
+                sim = max(s1, s2)
+                if sim >= min_similarity:
+                    key = (rec["track_norm"], rec["artist_norm"])
+                    if key not in scored or sim > scored[key][1]:
+                        scored[key] = (rec, sim)
+
+        if len(scored) < limit:
+            self._ensure_fallback_cache()
+            if self._fallback_rows_cache:
+                for _, sim, idx in process.extract(
+                    q_norm,
+                    self._fallback_combined_cache,
+                    scorer=fuzz.token_sort_ratio,
+                    processor=utils.default_process,
+                    limit=limit * 3,
+                    score_cutoff=min_similarity,
+                ):
+                    rec = self._fallback_rows_cache[idx]
+                    key = (rec["track_norm"], rec["artist_norm"])
+                    if key not in scored or sim > scored[key][1]:
+                        scored[key] = (rec, float(sim))
+
+        ranked = sorted(
+            scored.values(),
+            key=lambda item: (item[1], math.log1p(item[0].get("scrobble_count", 1))),
+            reverse=True,
+        )
+        results = []
+        for rec, sim in ranked[:limit]:
+            entry: Dict[str, Any] = {
+                "name": rec["track"],
+                "artist": rec["artist"],
+                "similarity": sim,
+                "scrobble_count": rec.get("scrobble_count", 1),
+            }
+            if rec.get("album"):
+                entry["album"] = rec["album"]
+            results.append(entry)
+        return results

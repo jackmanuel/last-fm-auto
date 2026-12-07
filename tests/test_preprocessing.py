@@ -68,6 +68,27 @@ class SplitArtistTrackTests(unittest.TestCase):
             preprocessing.match_youtube_channel_artist("Some Music Channel", ["Some Musician"])["artist"],
         )
 
+    def test_does_not_split_on_featured_artist(self):
+        artists = ["Earl Sweatshirt", "Navy Blue", "Jane Remover"]
+        for query in [
+            "The Mint feat. Navy Blue",
+            "The Mint (feat. Navy Blue)",
+            "The Mint ft. Navy Blue",
+            "The Mint featuring Navy Blue",
+            "Uncanny long arms (with Jane Remover)",
+        ]:
+            with self.subTest(query=query):
+                self.assertEqual(
+                    preprocessing.split_artist_track(query, artists),
+                    {"artist": None, "track": query},
+                )
+
+        # Dash-separated primary artist still splits cleanly
+        self.assertEqual(
+            preprocessing.split_artist_track("Earl Sweatshirt - The Mint feat. Navy Blue", artists),
+            {"artist": "Earl Sweatshirt", "track": "The Mint feat. Navy Blue"},
+        )
+
 
 class AbbreviationExpansionTests(unittest.TestCase):
     def test_expands_abbreviation_at_beginning_of_query(self):

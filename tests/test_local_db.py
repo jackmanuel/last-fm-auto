@@ -13,6 +13,7 @@ from last_fm_auto.local_db import (
     LocalTrackDB,
     discover_source_csvs,
     normalize_cache_key,
+    strip_track_noise,
 )
 from last_fm_auto.pipeline import TrackPipeline
 
@@ -317,6 +318,149 @@ class LocalTrackDBTests(unittest.TestCase):
             m_rare = pipeline.execute("shae universe real track", "Shae Universe - Real Track", verbose=False)
             self.assertEqual(m_rare["artist"], "Shae Universe")
             self.assertEqual(m_rare["name"], "Real Track")
+
+    def test_strip_track_noise_patterns_and_preservations(self):
+        # Remasters, mixes, editions, and chained suffixes
+        self.assertEqual(strip_track_noise("I Will - Remastered 2009"), "I Will")
+        self.assertEqual(strip_track_noise("I Will (Remastered 2009)"), "I Will")
+        self.assertEqual(strip_track_noise("This Night Has Opened My Eyes - 2011 Remaster"), "This Night Has Opened My Eyes")
+        self.assertEqual(strip_track_noise("1979 - Remastered 2012"), "1979")
+        self.assertEqual(strip_track_noise("Across The Universe - 2021 Glyn Johns Mix"), "Across The Universe")
+        self.assertEqual(strip_track_noise("Life on Mars? - 2015 Remaster"), "Life on Mars?")
+        self.assertEqual(strip_track_noise("Contingency Song (Album Version)"), "Contingency Song")
+        self.assertEqual(strip_track_noise("Song - Single Version"), "Song")
+        self.assertEqual(strip_track_noise("Song - Radio Edit"), "Song")
+        self.assertEqual(strip_track_noise("Song - 2012 Digital Remaster"), "Song")
+        self.assertEqual(strip_track_noise("Song - 2012 Remastered Version"), "Song")
+        self.assertEqual(strip_track_noise("Song (Mono)"), "Song")
+        self.assertEqual(strip_track_noise("Song - Bonus Track"), "Song")
+        self.assertEqual(strip_track_noise("Song (Deluxe Edition)"), "Song")
+        self.assertEqual(strip_track_noise("Song (Original Mix)"), "Song")
+
+        # Feature / producer templates
+        self.assertEqual(strip_track_noise("The Mint (feat. Navy Blue)"), "The Mint")
+        self.assertEqual(strip_track_noise("John Wayne [Feat. Buzzy Lee]"), "John Wayne")
+        self.assertEqual(strip_track_noise("Uncanny long arms (with Jane Remover)"), "Uncanny long arms")
+        self.assertEqual(
+            strip_track_noise("Supersonic (My Existence) [with Noisia, josh pan & Dylan Brady]"),
+            "Supersonic (My Existence)",
+        )
+        self.assertEqual(strip_track_noise("Track (ft. Someone)"), "Track")
+        self.assertEqual(strip_track_noise("Track (feat Someone)"), "Track")
+        self.assertEqual(strip_track_noise("Track (featuring Someone)"), "Track")
+        self.assertEqual(strip_track_noise("Track (w/ Someone)"), "Track")
+        self.assertEqual(strip_track_noise("Track (prod. Alchemist)"), "Track")
+        self.assertEqual(strip_track_noise("Track (Produced by Alchemist)"), "Track")
+        self.assertEqual(strip_track_noise("Track feat. Someone"), "Track")
+        self.assertEqual(strip_track_noise("Track ft. Someone & Another"), "Track")
+        self.assertEqual(strip_track_noise("Track (feat. Someone) - 2011 Remaster"), "Track")
+
+        # Preserved distinct recordings and safety fallbacks
+        self.assertEqual(strip_track_noise("All Too Well (Taylor's Version)"), "All Too Well (Taylor's Version)")
+        self.assertEqual(strip_track_noise("DOTS FREESTYLE REMIX"), "DOTS FREESTYLE REMIX")
+        self.assertEqual(strip_track_noise("Something (Acoustic)"), "Something (Acoustic)")
+        self.assertEqual(strip_track_noise("Something - Live"), "Something - Live")
+        self.assertEqual(strip_track_noise("Something (Demo)"), "Something (Demo)")
+        self.assertEqual(strip_track_noise("Something - Nightcore Edit"), "Something - Nightcore Edit")
+        self.assertEqual(strip_track_noise("Come Away With Me"), "Come Away With Me")
+        self.assertEqual(strip_track_noise("Remastered"), "Remastered")
+
+    def test_search_matches_remastered_and_featured_tracks_preserving_canonical_names(self):
+        db = LocalTrackDB(self.db_path)
+        db.add_track("I Will - Remastered 2009", "The Beatles", "The Beatles", scrobble_count=45)
+        db.add_track("The Mint (feat. Navy Blue)", "Earl Sweatshirt", "Some Rap Songs", scrobble_count=369)
+        db.add_track("All Too Well", "Taylor Swift", "Red", scrobble_count=30)
+        db.add_track("All Too Well (Taylor's Version)", "Taylor Swift", "Red (Taylor's Version)", scrobble_count=50)
+        db.add_track("Life on Mars? - 2015 Remaster", "David Bowie", "Hunky Dory", scrobble_count=144)
+
+        # Short Beatles remaster query (split and unsplit)
+        split_hit = db.search(track="I will", artist="The Beatles", min_similarity=80)
+        self.assertIsNotNone(split_hit)
+        self.assertEqual(split_hit["name"], "I Will - Remastered 2009")
+        self.assertEqual(split_hit["artist"], "The Beatles")
+        self.assertEqual(split_hit["similarity"], 100.0)
+
+        unsplit_hit = db.search(track="beatles i will", artist=None, min_similarity=80)
+        self.assertIsNotNone(unsplit_hit)
+        self.assertEqual(unsplit_hit["name"], "I Will - Remastered 2009")
+
+        # Featured track query without and with feature credit
+        feat_omitted = db.search(track="The Mint", artist="Earl Sweatshirt", min_similarity=80)
+        self.assertIsNotNone(feat_omitted)
+        self.assertEqual(feat_omitted["name"], "The Mint (feat. Navy Blue)")
+        self.assertEqual(feat_omitted["similarity"], 100.0)
+
+        feat_included = db.search(track="The Mint feat. Navy Blue", artist=None, min_similarity=80)
+        self.assertIsNotNone(feat_included)
+        self.assertEqual(feat_included["name"], "The Mint (feat. Navy Blue)")
+
+        # Split search keeps word order (swapped words should not match at 100%)
+        ordered_hit = db.search(track="life on mars", artist="David Bowie", min_similarity=80)
+        self.assertIsNotNone(ordered_hit)
+        self.assertEqual(ordered_hit["name"], "Life on Mars? - 2015 Remaster")
+        self.assertEqual(ordered_hit["similarity"], 100.0)
+
+        swapped_hit = db.search(track="mars on life", artist="David Bowie", min_similarity=80)
+        self.assertIsNone(swapped_hit)
+
+        # Taylor's Version stays distinct from the original
+        tv_original = db.search(track="All Too Well", artist="Taylor Swift", min_similarity=80)
+        self.assertIsNotNone(tv_original)
+        self.assertEqual(tv_original["name"], "All Too Well")
+
+        tv_explicit = db.search(track="All Too Well (Taylor's Version)", artist="Taylor Swift", min_similarity=80)
+        self.assertIsNotNone(tv_explicit)
+        self.assertEqual(tv_explicit["name"], "All Too Well (Taylor's Version)")
+
+    def test_legacy_db_schema_auto_migrates_processed_columns(self):
+        import sqlite3
+
+        conn = sqlite3.connect(str(self.db_path))
+        conn.executescript(
+            """
+            CREATE TABLE tracks (
+                id INTEGER PRIMARY KEY,
+                track TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                album TEXT NOT NULL DEFAULT '',
+                track_norm TEXT NOT NULL,
+                artist_norm TEXT NOT NULL,
+                scrobble_count INTEGER NOT NULL DEFAULT 1,
+                UNIQUE(track_norm, artist_norm)
+            );
+            CREATE VIRTUAL TABLE tracks_fts USING fts5(
+                track, artist, content='tracks', content_rowid='id',
+                tokenize='unicode61 remove_diacritics 2'
+            );
+            CREATE TABLE query_cache (
+                cache_key TEXT PRIMARY KEY,
+                raw_query TEXT NOT NULL,
+                track TEXT,
+                artist TEXT,
+                album TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL,
+                is_manual INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO tracks (track, artist, album, track_norm, artist_norm, scrobble_count)
+            VALUES ('I Will - Remastered 2009', 'The Beatles', 'The Beatles', 'i will - remastered 2009', 'the beatles', 20);
+            INSERT INTO tracks_fts(tracks_fts) VALUES('rebuild');
+            INSERT INTO query_cache (cache_key, raw_query, track, artist, album, source, is_manual, updated_at)
+            VALUES ('manual key', 'manual key', 'Saved', 'Artist', '', 'manual', 1, '2026-01-01T00:00:00+00:00');
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        # Opening with LocalTrackDB should auto-migrate columns, backfill, rebuild FTS5, and keep query_cache
+        db = LocalTrackDB(self.db_path)
+        hit = db.search(track="I will", artist="The Beatles", min_similarity=80)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["name"], "I Will - Remastered 2009")
+
+        cache_hit, cached = db.get_cached_match("manual key")
+        self.assertTrue(cache_hit)
+        self.assertEqual(cached["name"], "Saved")
 
 
 if __name__ == "__main__":

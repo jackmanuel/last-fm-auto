@@ -32,12 +32,102 @@ EXCLUDED_CSV_NAMES = {
 _YOUTUBE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 _FTS_TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
 
+_YEAR_PATTERN = r"(?:19|20)\d{2}"
+_EDITION_CORE = (
+    rf"(?:"
+    rf"{_YEAR_PATTERN}\s+(?:digital\s+|hd\s+|stereo\s+|mono\s+)?remaster(?:ed)?(?:\s+(?:version|edition|mix))?"
+    rf"|(?:digital(?:ly)?\s+|hd\s+)?remaster(?:ed)?(?:\s+{_YEAR_PATTERN})?(?:\s+(?:version|edition|mix))?"
+    rf"|{_YEAR_PATTERN}\s+(?:[\w'&.]+\s+){{0,3}}mix"
+    rf"|(?:original|mono|stereo)\s+mix"
+    rf"|mono(?:\s+version)?"
+    rf"|stereo(?:\s+version)?"
+    rf"|(?:album|single|original)\s+version"
+    rf"|radio\s+edit"
+    rf"|bonus(?:\s+track)?"
+    rf"|explicit(?:\s+version)?"
+    rf"|clean(?:\s+version)?"
+    rf"|(?:{_YEAR_PATTERN}\s+)?(?:deluxe|super\s+deluxe|anniversary|expanded|special|collector'?s)\s+edition"
+    rf")"
+)
+
+_PAREN_FEATURE_RE = re.compile(
+    r"\s*[\(\[]\s*(?:(?:feat|ft|prod)(?:\.\s*|\s+)|(?:featuring|with|produced\s+by)\s+|w/\s*)[^\)\]]+[\)\]]",
+    re.IGNORECASE,
+)
+_TRAILING_FEATURE_RE = re.compile(
+    r"(?:\s+[-\u2010-\u2015\u2212]\s+|\s+)(?:(?:feat|ft|prod)(?:\.\s*|\s+)|(?:featuring|produced\s+by)\s+)\S.*$",
+    re.IGNORECASE,
+)
+_PAREN_EDITION_RE = re.compile(
+    rf"\s*[\(\[]\s*{_EDITION_CORE}\s*[\)\]]",
+    re.IGNORECASE,
+)
+_DASH_EDITION_RE = re.compile(
+    rf"\s+[-\u2010-\u2015\u2212]\s+{_EDITION_CORE}\s*$",
+    re.IGNORECASE,
+)
+
 
 def normalize_text(value: str | None) -> str:
     """Lowercases and collapses whitespace for canonical key normalization."""
     if not value:
         return ""
     return re.sub(r"\s+", " ", str(value).strip().casefold())
+
+
+def strip_track_noise(track: str | None) -> str:
+    """
+    Strips common remaster, reissue/edition, and featured-artist suffixes from a
+    track title for fuzzy matching while leaving distinct recordings (such as
+    Live, Acoustic, Demo, Remix, or Taylor's Version) intact.
+    Falls back to the original trimmed title if stripping would leave it empty.
+    """
+    if not track:
+        return ""
+    original = re.sub(r"\s+", " ", str(track).strip())
+    if not original:
+        return ""
+
+    cleaned = original
+    previous = None
+    while previous != cleaned:
+        previous = cleaned
+        cleaned = _PAREN_FEATURE_RE.sub(" ", cleaned)
+        cleaned = _PAREN_EDITION_RE.sub(" ", cleaned)
+        cleaned = _DASH_EDITION_RE.sub("", cleaned)
+        cleaned = _TRAILING_FEATURE_RE.sub("", cleaned)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+
+    if not cleaned or not utils.default_process(cleaned):
+        return original
+    return cleaned
+
+
+def process_ordered(value: str | None) -> str:
+    """Case-folds and strips punctuation while preserving word order."""
+    if not value:
+        return ""
+    return utils.default_process(str(value))
+
+
+def process_sorted(value: str | None) -> str:
+    """Case-folds, strips punctuation, and sorts tokens alphabetically."""
+    processed = process_ordered(value)
+    if not processed:
+        return ""
+    return " ".join(sorted(processed.split()))
+
+
+def build_processed_track_fields(track: str, artist: str) -> Tuple[str, str, str, str]:
+    """
+    Computes pre-processed matching columns for a (track, artist) pair:
+    ``(track_clean, track_clean_norm, track_proc, combined_proc)``.
+    """
+    track_clean = strip_track_noise(track)
+    track_clean_norm = process_ordered(track_clean)
+    track_proc = process_sorted(track_clean)
+    combined_proc = process_sorted(f"{artist} {track_clean}")
+    return track_clean, track_clean_norm, track_proc, combined_proc
 
 
 def extract_youtube_video_id(value: str) -> Optional[str]:
@@ -176,6 +266,10 @@ class LocalTrackDB:
                     album TEXT NOT NULL DEFAULT '',
                     track_norm TEXT NOT NULL,
                     artist_norm TEXT NOT NULL,
+                    track_clean TEXT NOT NULL DEFAULT '',
+                    track_clean_norm TEXT NOT NULL DEFAULT '',
+                    track_proc TEXT NOT NULL DEFAULT '',
+                    combined_proc TEXT NOT NULL DEFAULT '',
                     scrobble_count INTEGER NOT NULL DEFAULT 1,
                     UNIQUE(track_norm, artist_norm)
                 );
@@ -184,7 +278,7 @@ class LocalTrackDB:
                 CREATE INDEX IF NOT EXISTS idx_tracks_track_norm ON tracks(track_norm);
 
                 CREATE VIRTUAL TABLE IF NOT EXISTS tracks_fts USING fts5(
-                    track,
+                    track_clean,
                     artist,
                     content='tracks',
                     content_rowid='id',
@@ -214,6 +308,60 @@ class LocalTrackDB:
                 );
                 """
             )
+            self._migrate_processed_columns(conn)
+
+    def _migrate_processed_columns(self, conn: sqlite3.Connection) -> None:
+        """
+        Migrates older SQLite databases by adding pre-processed track columns,
+        backfilling existing rows, and updating ``tracks_fts`` to index ``track_clean``.
+        """
+        existing_cols = {
+            row["name"] for row in conn.execute("PRAGMA table_info(tracks)").fetchall()
+        }
+        required_cols = ("track_clean", "track_clean_norm", "track_proc", "combined_proc")
+        added_any = False
+        for col in required_cols:
+            if col not in existing_cols:
+                conn.execute(f"ALTER TABLE tracks ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
+                added_any = True
+
+        # Check if FTS5 still points to the legacy `track` column instead of `track_clean`
+        fts_row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tracks_fts'"
+        ).fetchone()
+        fts_needs_recreate = bool(fts_row and "track_clean" not in (fts_row["sql"] or ""))
+
+        if added_any:
+            rows = conn.execute("SELECT id, track, artist FROM tracks").fetchall()
+            if rows:
+                updates = []
+                for r in rows:
+                    tc, tcn, tp, cp = build_processed_track_fields(r["track"], r["artist"])
+                    updates.append((tc, tcn, tp, cp, r["id"]))
+                conn.executemany(
+                    """
+                    UPDATE tracks
+                    SET track_clean = ?, track_clean_norm = ?, track_proc = ?, combined_proc = ?
+                    WHERE id = ?
+                    """,
+                    updates,
+                )
+
+        if added_any or fts_needs_recreate:
+            conn.execute("DROP TABLE IF EXISTS tracks_fts")
+            conn.execute(
+                """
+                CREATE VIRTUAL TABLE tracks_fts USING fts5(
+                    track_clean,
+                    artist,
+                    content='tracks',
+                    content_rowid='id',
+                    tokenize='unicode61 remove_diacritics 2'
+                )
+                """
+            )
+            conn.execute("INSERT INTO tracks_fts(tracks_fts) VALUES('rebuild')")
+            conn.commit()
 
     def _invalidate_memory_caches(self) -> None:
         self._unique_artists_cache = None
@@ -345,14 +493,30 @@ class LocalTrackDB:
             track_name, artist_name = canonical[(track_norm, artist_norm)]
             alb_counter = album_counts.get((track_norm, artist_norm))
             best_album = alb_counter.most_common(1)[0][0] if alb_counter else ""
+            track_clean, track_clean_norm, track_proc, combined_proc = build_processed_track_fields(
+                track_name, artist_name
+            )
             records.append(
-                (track_name, artist_name, best_album, track_norm, artist_norm, scrobble_count)
+                (
+                    track_name,
+                    artist_name,
+                    best_album,
+                    track_norm,
+                    artist_norm,
+                    track_clean,
+                    track_clean_norm,
+                    track_proc,
+                    combined_proc,
+                    scrobble_count,
+                )
             )
             kept_artist_norms.add(artist_norm)
 
         # Compute end-of-title collision counts across kept tracks for allow_split filtering
         trailing_hits: Counter[str] = Counter()
-        for _, _, _, track_norm, artist_norm, _ in records:
+        for rec in records:
+            track_norm = rec[3]
+            artist_norm = rec[4]
             words = re.findall(r"[a-z0-9]+", track_norm)
             if len(words) >= 2:
                 for k in (1, 2):
@@ -404,8 +568,11 @@ class LocalTrackDB:
             conn.execute("DELETE FROM tracks")
             conn.executemany(
                 """
-                INSERT INTO tracks (track, artist, album, track_norm, artist_norm, scrobble_count)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO tracks (
+                    track, artist, album, track_norm, artist_norm,
+                    track_clean, track_clean_norm, track_proc, combined_proc, scrobble_count
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 records,
             )
@@ -443,13 +610,17 @@ class LocalTrackDB:
         Inserts or updates a single track in the local DB and refreshes FTS5.
         Returns True if a new track was inserted, False if an existing track was updated.
         """
-        track_clean = track.strip()
-        artist_clean = artist.strip()
-        album_clean = (album or "").strip()
-        track_norm = normalize_text(track_clean)
-        artist_norm = normalize_text(artist_clean)
+        track_trimmed = track.strip()
+        artist_trimmed = artist.strip()
+        album_trimmed = (album or "").strip()
+        track_norm = normalize_text(track_trimmed)
+        artist_norm = normalize_text(artist_trimmed)
         if not track_norm or not artist_norm:
             raise ValueError("Track and artist must be non-empty.")
+
+        track_clean, track_clean_norm, track_proc, combined_proc = build_processed_track_fields(
+            track_trimmed, artist_trimmed
+        )
 
         with self._connect() as conn:
             existing = conn.execute(
@@ -458,20 +629,50 @@ class LocalTrackDB:
             ).fetchone()
 
             if existing:
-                new_album = album_clean or existing["album"]
+                new_album = album_trimmed or existing["album"]
                 new_count = max(int(existing["scrobble_count"]), int(scrobble_count))
                 conn.execute(
-                    "UPDATE tracks SET track = ?, artist = ?, album = ?, scrobble_count = ? WHERE id = ?",
-                    (track_clean, artist_clean, new_album, new_count, existing["id"]),
+                    """
+                    UPDATE tracks
+                    SET track = ?, artist = ?, album = ?,
+                        track_clean = ?, track_clean_norm = ?, track_proc = ?, combined_proc = ?,
+                        scrobble_count = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        track_trimmed,
+                        artist_trimmed,
+                        new_album,
+                        track_clean,
+                        track_clean_norm,
+                        track_proc,
+                        combined_proc,
+                        new_count,
+                        existing["id"],
+                    ),
                 )
                 inserted = False
             else:
                 conn.execute(
                     """
-                    INSERT INTO tracks (track, artist, album, track_norm, artist_norm, scrobble_count)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    INSERT INTO tracks (
+                        track, artist, album, track_norm, artist_norm,
+                        track_clean, track_clean_norm, track_proc, combined_proc, scrobble_count
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (track_clean, artist_clean, album_clean, track_norm, artist_norm, max(1, int(scrobble_count))),
+                    (
+                        track_trimmed,
+                        artist_trimmed,
+                        album_trimmed,
+                        track_norm,
+                        artist_norm,
+                        track_clean,
+                        track_clean_norm,
+                        track_proc,
+                        combined_proc,
+                        max(1, int(scrobble_count)),
+                    ),
                 )
                 inserted = True
 
@@ -483,7 +684,7 @@ class LocalTrackDB:
                     artist = excluded.artist,
                     scrobble_count = MAX(artists.scrobble_count, excluded.scrobble_count)
                 """,
-                (artist_norm, artist_clean, max(1, int(scrobble_count)), 1 if len(artist_clean) > 2 else 0),
+                (artist_norm, artist_trimmed, max(1, int(scrobble_count)), 1 if len(artist_trimmed) > 2 else 0),
             )
 
             conn.execute("INSERT INTO tracks_fts(tracks_fts) VALUES('rebuild')")
@@ -659,12 +860,16 @@ class LocalTrackDB:
             return
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT track, artist, album, track_norm, artist_norm, scrobble_count FROM tracks"
+                """
+                SELECT track, artist, album, track_norm, artist_norm,
+                       track_clean, track_clean_norm, track_proc, combined_proc, scrobble_count
+                FROM tracks
+                """
             ).fetchall()
             records = [dict(r) for r in rows]
         self._fallback_rows_cache = records
-        self._fallback_tracks_cache = [r["track_norm"] for r in records]
-        self._fallback_combined_cache = [f"{r['artist_norm']} {r['track_norm']}" for r in records]
+        self._fallback_tracks_cache = [r["track_proc"] for r in records]
+        self._fallback_combined_cache = [r["combined_proc"] for r in records]
 
     def search(
         self,
@@ -675,7 +880,7 @@ class LocalTrackDB:
         weight_popularity: float = 0.20,
     ) -> Optional[Dict[str, Any]]:
         """
-        Searches the SQLite track catalog using tiered filtering + RapidFuzz
+        Searches the SQLite track catalogue using tiered filtering + RapidFuzz
         and log1p(scrobble_count) tiebreaking.
         """
         q_track_norm = normalize_text(track)
@@ -684,7 +889,7 @@ class LocalTrackDB:
 
         if artist:
             return self._search_split(
-                q_track_norm=q_track_norm,
+                q_track_raw=track,
                 q_artist_norm=normalize_text(artist),
                 min_similarity=min_similarity,
                 weight_similarity=weight_similarity,
@@ -693,24 +898,53 @@ class LocalTrackDB:
 
         return self._search_unsplit(
             q_raw=track,
-            q_norm=q_track_norm,
             min_similarity=min_similarity,
             weight_similarity=weight_similarity,
             weight_popularity=weight_popularity,
         )
 
+    def _score_split_track(
+        self,
+        q_track_clean_norm: str,
+        q_track_raw_norm: str,
+        rec: Dict[str, Any],
+    ) -> float:
+        """
+        Scores a track in split search while preserving word order.
+        Compares the stripped, punctuation-normalized query against ``track_clean_norm``,
+        and also checks the raw normalized title if the DB entry was stripped so explicit
+        edition/feature queries still score cleanly.
+        """
+        t_sim = fuzz.ratio(q_track_clean_norm, rec["track_clean_norm"])
+        if rec["track_clean"] != rec["track"]:
+            raw_sim = fuzz.ratio(q_track_raw_norm, process_ordered(rec["track"]))
+            if raw_sim > t_sim:
+                t_sim = raw_sim
+        return t_sim
+
     def _search_split(
         self,
-        q_track_norm: str,
+        q_track_raw: str,
         q_artist_norm: str,
         min_similarity: float,
         weight_similarity: float,
         weight_popularity: float,
     ) -> Optional[Dict[str, Any]]:
+        q_track_clean = strip_track_noise(q_track_raw)
+        q_track_clean_norm = process_ordered(q_track_clean)
+        q_track_raw_norm = process_ordered(q_track_raw)
+        if not q_track_clean_norm:
+            return None
+
         # Tier 1: Exact normalized artist lookup (<1 ms)
         with self._connect() as conn:
             exact_rows = conn.execute(
-                "SELECT track, artist, album, track_norm, artist_norm, scrobble_count FROM tracks WHERE artist_norm = ?",
+                """
+                SELECT track, artist, album, track_norm, artist_norm,
+                       track_clean, track_clean_norm, scrobble_count
+                FROM tracks
+                WHERE artist_norm = ?
+                """,
                 (q_artist_norm,),
             ).fetchall()
 
@@ -718,7 +952,7 @@ class LocalTrackDB:
             cands = []
             for r in exact_rows:
                 rec = dict(r)
-                t_sim = fuzz.ratio(q_track_norm, rec["track_norm"])
+                t_sim = self._score_split_track(q_track_clean_norm, q_track_raw_norm, rec)
                 sim = 0.4 * 100.0 + 0.6 * t_sim
                 cands.append((rec, sim))
             match = _pick_best_candidate(cands, min_similarity, weight_similarity, weight_popularity)
@@ -744,7 +978,12 @@ class LocalTrackDB:
         placeholders = ",".join("?" * len(art_scores))
         with self._connect() as conn:
             rows = conn.execute(
-                f"SELECT track, artist, album, track_norm, artist_norm, scrobble_count FROM tracks WHERE artist_norm IN ({placeholders})",
+                f"""
+                SELECT track, artist, album, track_norm, artist_norm,
+                       track_clean, track_clean_norm, scrobble_count
+                FROM tracks
+                WHERE artist_norm IN ({placeholders})
+                """,
                 list(art_scores.keys()),
             ).fetchall()
 
@@ -752,29 +991,53 @@ class LocalTrackDB:
         for r in rows:
             rec = dict(r)
             a_sim = art_scores.get(rec["artist_norm"], 0.0)
-            t_sim = fuzz.ratio(q_track_norm, rec["track_norm"])
+            t_sim = self._score_split_track(q_track_clean_norm, q_track_raw_norm, rec)
             sim = 0.4 * a_sim + 0.6 * t_sim
             cands.append((rec, sim))
 
         return _pick_best_candidate(cands, min_similarity, weight_similarity, weight_popularity)
 
+    def _score_unsplit_record(
+        self,
+        q_proc: str,
+        q_raw_proc: str,
+        rec: Dict[str, Any],
+    ) -> float:
+        """
+        Scores a track in unsplit search using pre-sorted token strings.
+        """
+        s1 = fuzz.ratio(q_proc, rec["track_proc"])
+        s2 = fuzz.ratio(q_proc, rec["combined_proc"])
+        best = max(s1, s2)
+        if rec["track_clean"] != rec["track"]:
+            r1 = fuzz.ratio(q_raw_proc, process_sorted(rec["track"]))
+            r2 = fuzz.ratio(q_raw_proc, process_sorted(f"{rec['artist']} {rec['track']}"))
+            best = max(best, r1, r2)
+        return best
+
     def _search_unsplit(
         self,
         q_raw: str,
-        q_norm: str,
         min_similarity: float,
         weight_similarity: float,
         weight_popularity: float,
     ) -> Optional[Dict[str, Any]]:
-        # Tier 1: SQLite FTS5 BM25 pre-filter
-        tokens = [tok for tok in _FTS_TOKEN_RE.findall(q_raw) if len(tok) >= 2]
+        q_clean = strip_track_noise(q_raw)
+        q_proc = process_sorted(q_clean)
+        q_raw_proc = process_sorted(q_raw)
+        if not q_proc:
+            return None
+
+        # Tier 1: SQLite FTS5 BM25 pre-filter over cleaned track titles + artist names
+        tokens = [tok for tok in _FTS_TOKEN_RE.findall(q_clean) if len(tok) >= 2]
         if tokens:
             fts_query = " OR ".join(f'"{tok}"*' for tok in tokens[:12])
             try:
                 with self._connect() as conn:
                     rows = conn.execute(
                         """
-                        SELECT t.track, t.artist, t.album, t.track_norm, t.artist_norm, t.scrobble_count
+                        SELECT t.track, t.artist, t.album, t.track_norm, t.artist_norm,
+                               t.track_clean, t.track_proc, t.combined_proc, t.scrobble_count
                         FROM tracks_fts f
                         JOIN tracks t ON t.id = f.rowid
                         WHERE tracks_fts MATCH ?
@@ -790,38 +1053,33 @@ class LocalTrackDB:
                 cands = []
                 for r in rows:
                     rec = dict(r)
-                    s1 = fuzz.token_sort_ratio(q_norm, rec["track_norm"], processor=utils.default_process)
-                    s2 = fuzz.token_sort_ratio(
-                        q_norm,
-                        f"{rec['artist_norm']} {rec['track_norm']}",
-                        processor=utils.default_process,
-                    )
-                    cands.append((rec, max(s1, s2)))
+                    sim = self._score_unsplit_record(q_proc, q_raw_proc, rec)
+                    cands.append((rec, sim))
                 match = _pick_best_candidate(cands, min_similarity, weight_similarity, weight_popularity)
                 if match:
                     return match
 
-        # Tier 2: Full-catalog RapidFuzz C++ fallback (handles typos / punctuation / non-ASCII)
+        # Tier 2: Full-catalogue RapidFuzz C++ fallback on pre-sorted strings (no per-row preprocessing)
         self._ensure_fallback_cache()
         if not self._fallback_rows_cache:
             return None
 
         best_by_idx: Dict[int, float] = {}
         for _, score, idx in process.extract(
-            q_norm,
+            q_proc,
             self._fallback_combined_cache,
-            scorer=fuzz.token_sort_ratio,
-            processor=utils.default_process,
+            scorer=fuzz.ratio,
+            processor=None,
             limit=25,
             score_cutoff=min_similarity,
         ):
             best_by_idx[idx] = max(best_by_idx.get(idx, 0.0), float(score))
 
         for _, score, idx in process.extract(
-            q_norm,
+            q_proc,
             self._fallback_tracks_cache,
-            scorer=fuzz.token_sort_ratio,
-            processor=utils.default_process,
+            scorer=fuzz.ratio,
+            processor=None,
             limit=25,
             score_cutoff=min_similarity,
         ):
@@ -843,20 +1101,23 @@ class LocalTrackDB:
         Returns up to ``limit`` closest track candidates from the local DB for
         interactive selection (e.g. backfill CLI).
         """
-        q_norm = normalize_text(query)
-        if not q_norm:
+        q_clean = strip_track_noise(query)
+        q_proc = process_sorted(q_clean)
+        q_raw_proc = process_sorted(query)
+        if not q_proc:
             return []
 
         scored: Dict[Tuple[str, str], Tuple[Dict[str, Any], float]] = {}
 
-        tokens = [tok for tok in _FTS_TOKEN_RE.findall(query) if len(tok) >= 2]
+        tokens = [tok for tok in _FTS_TOKEN_RE.findall(q_clean) if len(tok) >= 2]
         if tokens:
             fts_query = " OR ".join(f'"{tok}"*' for tok in tokens[:12])
             try:
                 with self._connect() as conn:
                     rows = conn.execute(
                         """
-                        SELECT t.track, t.artist, t.album, t.track_norm, t.artist_norm, t.scrobble_count
+                        SELECT t.track, t.artist, t.album, t.track_norm, t.artist_norm,
+                               t.track_clean, t.track_proc, t.combined_proc, t.scrobble_count
                         FROM tracks_fts f
                         JOIN tracks t ON t.id = f.rowid
                         WHERE tracks_fts MATCH ?
@@ -870,13 +1131,7 @@ class LocalTrackDB:
 
             for r in rows:
                 rec = dict(r)
-                s1 = fuzz.token_sort_ratio(q_norm, rec["track_norm"], processor=utils.default_process)
-                s2 = fuzz.token_sort_ratio(
-                    q_norm,
-                    f"{rec['artist_norm']} {rec['track_norm']}",
-                    processor=utils.default_process,
-                )
-                sim = max(s1, s2)
+                sim = self._score_unsplit_record(q_proc, q_raw_proc, rec)
                 if sim >= min_similarity:
                     key = (rec["track_norm"], rec["artist_norm"])
                     if key not in scored or sim > scored[key][1]:
@@ -886,10 +1141,10 @@ class LocalTrackDB:
             self._ensure_fallback_cache()
             if self._fallback_rows_cache:
                 for _, sim, idx in process.extract(
-                    q_norm,
+                    q_proc,
                     self._fallback_combined_cache,
-                    scorer=fuzz.token_sort_ratio,
-                    processor=utils.default_process,
+                    scorer=fuzz.ratio,
+                    processor=None,
                     limit=limit * 3,
                     score_cutoff=min_similarity,
                 ):

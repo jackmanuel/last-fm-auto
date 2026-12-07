@@ -46,6 +46,10 @@ ABBREVIATION_MAP = _load_json_dict(config.ABBREVIATIONS_FILE, "Abbreviations")
 ARTIST_LIST = _load_json_list(config.DATA_DIR / "artists.json", "Artists")
 DASH_SEPARATOR_PATTERN = r'\s+[-\u2010\u2011\u2012\u2013\u2014\u2015\u2212\uFE58\uFE63\uFF0D]\s+'
 DASH_TOPIC_SUFFIX_PATTERN = re.compile(r'\s*[-\u2010-\u2015\u2212]\s*topic$', re.IGNORECASE)
+TRAILING_FEATURE_CUE_PATTERN = re.compile(
+    r'(?:(?:^|\s|[\(\[])(?:feat\.?|ft\.?|featuring|prod\.?)|[\(\[]with)$',
+    re.IGNORECASE,
+)
 CHANNEL_WORD_SUFFIXES = (
     "official artist channel",
     "official youtube channel",
@@ -267,6 +271,8 @@ def split_artist_track(query: str, artist_list: list, threshold: int = 80):
     # Check for "track artist" format by trying all split points
     for i in range(1, len(words)):
         track_candidate = " ".join(words[:i])
+        if TRAILING_FEATURE_CUE_PATTERN.search(track_candidate):
+            continue
         artist_candidate = " ".join(words[i:])
         result = process.extractOne(artist_candidate, artist_list, processor=utils.default_process)
         if result:

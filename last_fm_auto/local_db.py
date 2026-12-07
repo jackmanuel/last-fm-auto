@@ -41,10 +41,13 @@ def normalize_text(value: str | None) -> str:
 
 
 def extract_youtube_video_id(value: str) -> Optional[str]:
-    """Extracts an 11-character YouTube video ID from common YouTube URL formats."""
+    """Extracts an 11-character YouTube video ID from common YouTube URL formats or yt:<id> keys."""
     if not value:
         return None
     text = value.strip()
+    if text.lower().startswith("yt:"):
+        vid = text[3:].strip()
+        return vid if _YOUTUBE_ID_RE.match(vid) else None
     if "youtube.com" not in text.lower() and "youtu.be" not in text.lower():
         return None
     try:
@@ -146,6 +149,8 @@ class LocalTrackDB:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._unique_artists_cache: Optional[List[str]] = None
+        self._split_artists_cache: Optional[List[str]] = None
+        self._all_artists_cache: Optional[List[str]] = None
         self._fallback_rows_cache: Optional[List[Dict[str, Any]]] = None
         self._fallback_combined_cache: Optional[List[str]] = None
         self._fallback_tracks_cache: Optional[List[str]] = None
@@ -186,6 +191,17 @@ class LocalTrackDB:
                     tokenize='unicode61 remove_diacritics 2'
                 );
 
+                CREATE TABLE IF NOT EXISTS artists (
+                    artist_norm TEXT PRIMARY KEY,
+                    artist TEXT NOT NULL,
+                    scrobble_count INTEGER NOT NULL DEFAULT 1,
+                    high_priority_scrobbles INTEGER NOT NULL DEFAULT 0,
+                    is_high_priority INTEGER NOT NULL DEFAULT 0,
+                    allow_split INTEGER NOT NULL DEFAULT 1
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_artists_allow_split ON artists(allow_split);
+
                 CREATE TABLE IF NOT EXISTS query_cache (
                     cache_key TEXT PRIMARY KEY,
                     raw_query TEXT NOT NULL,
@@ -201,6 +217,8 @@ class LocalTrackDB:
 
     def _invalidate_memory_caches(self) -> None:
         self._unique_artists_cache = None
+        self._split_artists_cache = None
+        self._all_artists_cache = None
         self._fallback_rows_cache = None
         self._fallback_combined_cache = None
         self._fallback_tracks_cache = None
@@ -212,7 +230,15 @@ class LocalTrackDB:
 
     def artist_count(self) -> int:
         with self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) FROM artists").fetchone()
+            if row and int(row[0]) > 0:
+                return int(row[0])
             row = conn.execute("SELECT COUNT(DISTINCT artist_norm) FROM tracks").fetchone()
+            return int(row[0]) if row else 0
+
+    def split_artist_count(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) FROM artists WHERE allow_split = 1").fetchone()
             return int(row[0]) if row else 0
 
     def cache_count(self) -> int:
@@ -220,13 +246,34 @@ class LocalTrackDB:
             row = conn.execute("SELECT COUNT(*) FROM query_cache").fetchone()
             return int(row[0]) if row else 0
 
-    def build_from_csvs(self, csv_paths: Iterable[Path | str]) -> Dict[str, int]:
+    def build_from_csvs(
+        self,
+        csv_paths: Iterable[Path | str],
+        high_priority_sources: Optional[Iterable[str]] = None,
+        min_track_scrobbles_high_priority: int = 1,
+        min_track_scrobbles_low_priority: int = 1,
+        min_artist_scrobbles_high_priority: int = 1,
+        min_artist_scrobbles_low_priority: int = 1,
+        rejected_comma_artists: Optional[Iterable[str]] = None,
+        allowed_artists: Optional[Iterable[str]] = None,
+        min_collision_hits: int = 15,
+        max_collision_scrobbles: int = 150,
+    ) -> Dict[str, int]:
         """
-        Rebuilds the ``tracks`` and ``tracks_fts`` tables from semicolon-delimited
-        Last.fm export CSVs while preserving all entries in ``query_cache``.
+        Rebuilds the ``tracks``, ``tracks_fts``, and ``artists`` tables from
+        semicolon-delimited Last.fm export CSVs while preserving ``query_cache``.
         """
+        hp_tokens = [s.strip().casefold() for s in (high_priority_sources or []) if s and s.strip()]
+        rejected_set = {normalize_text(a) for a in (rejected_comma_artists or []) if a}
+        allowed_set = {normalize_text(a) for a in (allowed_artists or []) if a}
+
         counts: Counter[Tuple[str, str]] = Counter()
+        artist_total_counts: Counter[str] = Counter()
+        artist_hp_counts: Counter[str] = Counter()
         canonical: Dict[Tuple[str, str], Tuple[str, str]] = {}
+        canonical_from_hp: set[Tuple[str, str]] = set()
+        canonical_artist: Dict[str, str] = {}
+        canonical_artist_from_hp: set[str] = set()
         album_counts: Dict[Tuple[str, str], Counter[str]] = {}
         total_rows = 0
         files_used = 0
@@ -241,6 +288,9 @@ class LocalTrackDB:
                 continue
 
             files_used += 1
+            stem_cf = path.stem.casefold()
+            is_hp_file = any(tok in stem_cf for tok in hp_tokens) if hp_tokens else False
+
             with open(path, "r", encoding="utf-8-sig", errors="replace", newline="") as f:
                 reader = csv.DictReader(f, delimiter=";")
                 if not reader.fieldnames or "Track" not in reader.fieldnames or "Artist" not in reader.fieldnames:
@@ -254,22 +304,100 @@ class LocalTrackDB:
                     if not track or not artist:
                         continue
 
-                    key = (normalize_text(track), normalize_text(artist))
+                    track_norm = normalize_text(track)
+                    artist_norm = normalize_text(artist)
+                    key = (track_norm, artist_norm)
                     counts[key] += 1
-                    if key not in canonical:
+                    artist_total_counts[artist_norm] += 1
+                    if is_hp_file:
+                        artist_hp_counts[artist_norm] += 1
+
+                    # Prefer canonical capitalization from high-priority CSVs
+                    if key not in canonical or (is_hp_file and key not in canonical_from_hp):
                         canonical[key] = (track, artist)
+                        if is_hp_file:
+                            canonical_from_hp.add(key)
+
+                    if artist_norm not in canonical_artist or (
+                        is_hp_file and artist_norm not in canonical_artist_from_hp
+                    ):
+                        canonical_artist[artist_norm] = artist
+                        if is_hp_file:
+                            canonical_artist_from_hp.add(artist_norm)
+
                     if album:
                         if key not in album_counts:
                             album_counts[key] = Counter()
                         album_counts[key][album] += 1
 
+        # Filter tracks: keep >= min_track_scrobbles_high_priority for high-priority artists,
+        # and >= min_track_scrobbles_low_priority for low-priority artists.
         records = []
+        kept_artist_norms: set[str] = set()
+        tracks_dropped = 0
         for (track_norm, artist_norm), scrobble_count in counts.items():
+            is_hp_artist = artist_hp_counts.get(artist_norm, 0) > 0
+            min_req = min_track_scrobbles_high_priority if is_hp_artist else min_track_scrobbles_low_priority
+            if scrobble_count < min_req:
+                tracks_dropped += 1
+                continue
+
             track_name, artist_name = canonical[(track_norm, artist_norm)]
             alb_counter = album_counts.get((track_norm, artist_norm))
             best_album = alb_counter.most_common(1)[0][0] if alb_counter else ""
             records.append(
                 (track_name, artist_name, best_album, track_norm, artist_norm, scrobble_count)
+            )
+            kept_artist_norms.add(artist_norm)
+
+        # Compute end-of-title collision counts across kept tracks for allow_split filtering
+        trailing_hits: Counter[str] = Counter()
+        for _, _, _, track_norm, artist_norm, _ in records:
+            words = re.findall(r"[a-z0-9]+", track_norm)
+            if len(words) >= 2:
+                for k in (1, 2):
+                    if len(words) > k:
+                        tail = " ".join(words[-k:])
+                        if tail in kept_artist_norms and tail != artist_norm:
+                            trailing_hits[tail] += 1
+
+        artist_records = []
+        split_allowed_count = 0
+        for artist_norm in sorted(kept_artist_norms):
+            artist_name = canonical_artist[artist_norm]
+            total_scrobbles = artist_total_counts[artist_norm]
+            hp_scrobbles = artist_hp_counts.get(artist_norm, 0)
+            is_hp = 1 if hp_scrobbles > 0 else 0
+
+            meets_scrobble_cutoff = (
+                (is_hp and hp_scrobbles >= min_artist_scrobbles_high_priority)
+                or (total_scrobbles >= min_artist_scrobbles_low_priority)
+            )
+
+            allow_split = meets_scrobble_cutoff
+            if allow_split and artist_norm in rejected_set:
+                allow_split = False
+            if allow_split and artist_norm not in allowed_set:
+                if len(artist_name) <= 2:
+                    allow_split = False
+                elif (
+                    trailing_hits.get(artist_norm, 0) >= min_collision_hits
+                    and total_scrobbles < max_collision_scrobbles
+                ):
+                    allow_split = False
+
+            if allow_split:
+                split_allowed_count += 1
+
+            artist_records.append(
+                (
+                    artist_norm,
+                    artist_name,
+                    total_scrobbles,
+                    hp_scrobbles,
+                    is_hp,
+                    1 if allow_split else 0,
+                )
             )
 
         with self._connect() as conn:
@@ -281,6 +409,16 @@ class LocalTrackDB:
                 """,
                 records,
             )
+            conn.execute("DELETE FROM artists")
+            conn.executemany(
+                """
+                INSERT INTO artists (
+                    artist_norm, artist, scrobble_count, high_priority_scrobbles, is_high_priority, allow_split
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                artist_records,
+            )
             conn.execute("INSERT INTO tracks_fts(tracks_fts) VALUES('rebuild')")
             conn.commit()
 
@@ -289,7 +427,9 @@ class LocalTrackDB:
             "files_used": files_used,
             "total_rows": total_rows,
             "unique_tracks": len(records),
-            "unique_artists": self.artist_count(),
+            "tracks_dropped": tracks_dropped,
+            "unique_artists": len(artist_records),
+            "split_artists": split_allowed_count,
         }
 
     def add_track(
@@ -335,6 +475,17 @@ class LocalTrackDB:
                 )
                 inserted = True
 
+            conn.execute(
+                """
+                INSERT INTO artists (artist_norm, artist, scrobble_count, high_priority_scrobbles, is_high_priority, allow_split)
+                VALUES (?, ?, ?, 0, 0, ?)
+                ON CONFLICT(artist_norm) DO UPDATE SET
+                    artist = excluded.artist,
+                    scrobble_count = MAX(artists.scrobble_count, excluded.scrobble_count)
+                """,
+                (artist_norm, artist_clean, max(1, int(scrobble_count)), 1 if len(artist_clean) > 2 else 0),
+            )
+
             conn.execute("INSERT INTO tracks_fts(tracks_fts) VALUES('rebuild')")
             conn.commit()
 
@@ -347,16 +498,23 @@ class LocalTrackDB:
         self,
         query: str,
         resolved_title: Optional[str] = None,
+        resolved_url: Optional[str] = None,
     ) -> Tuple[bool, Optional[Dict[str, Any]]]:
         """
         Looks up a cached match in ``query_cache``.
+        Checks ``resolved_url`` (normalized to ``yt:<video_id>`` for YouTube URLs)
+        first when provided, then falls back to ``query`` and ``resolved_title``.
         Returns ``(hit, match_dict_or_None)`` where ``(True, None)`` indicates an
         explicit cached ``no_match`` rejection.
         """
         keys_to_try = []
+        if resolved_url:
+            k_url = normalize_cache_key(resolved_url)
+            if k_url:
+                keys_to_try.append(k_url)
         if query:
             k = normalize_cache_key(query)
-            if k:
+            if k and k not in keys_to_try:
                 keys_to_try.append(k)
         if resolved_title:
             k_res = normalize_cache_key(resolved_title)
@@ -470,9 +628,31 @@ class LocalTrackDB:
     def _get_unique_artists(self) -> List[str]:
         if self._unique_artists_cache is None:
             with self._connect() as conn:
-                rows = conn.execute("SELECT DISTINCT artist_norm FROM tracks").fetchall()
+                rows = conn.execute("SELECT artist_norm FROM artists").fetchall()
+                if not rows:
+                    rows = conn.execute("SELECT DISTINCT artist_norm FROM tracks").fetchall()
                 self._unique_artists_cache = [r[0] for r in rows]
         return self._unique_artists_cache
+
+    def get_split_artists(self) -> List[str]:
+        """Returns cached canonical artist names where allow_split = 1."""
+        if self._split_artists_cache is None:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT artist FROM artists WHERE allow_split = 1 ORDER BY artist"
+                ).fetchall()
+                self._split_artists_cache = [r[0] for r in rows]
+        return self._split_artists_cache
+
+    def get_all_artists(self) -> List[str]:
+        """Returns cached canonical names for all artists in the local DB."""
+        if self._all_artists_cache is None:
+            with self._connect() as conn:
+                rows = conn.execute("SELECT artist FROM artists ORDER BY artist").fetchall()
+                if not rows:
+                    rows = conn.execute("SELECT DISTINCT artist FROM tracks ORDER BY artist").fetchall()
+                self._all_artists_cache = [r[0] for r in rows]
+        return self._all_artists_cache
 
     def _ensure_fallback_cache(self) -> None:
         if self._fallback_rows_cache is not None:

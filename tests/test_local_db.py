@@ -89,8 +89,10 @@ class LocalTrackDBTests(unittest.TestCase):
     def test_youtube_url_cache_keys_normalize_across_formats(self):
         k1 = normalize_cache_key("https://www.youtube.com/watch?v=esRAdBdox3E&t=12")
         k2 = normalize_cache_key("https://youtu.be/esRAdBdox3E")
+        k3 = normalize_cache_key("yt:esRAdBdox3E")
         self.assertEqual(k1, "yt:esRAdBdox3E")
         self.assertEqual(k1, k2)
+        self.assertEqual(k1, k3)
 
     def test_manual_override_and_no_match_protected_from_auto_writes(self):
         db = LocalTrackDB(self.db_path)
@@ -147,6 +149,174 @@ class LocalTrackDBTests(unittest.TestCase):
         self.assertTrue(hit)
         self.assertEqual(cached["name"], "The Adults Are Talking")
         self.assertEqual(cached["album"], "The New Abnormal")
+
+    def test_pipeline_keys_cache_by_resolved_youtube_url_across_query_variants(self):
+        db = LocalTrackDB(self.db_path)
+        db.add_track(track="Someday", artist="The Strokes", album="Is This It", scrobble_count=42)
+
+        pipeline = TrackPipeline.from_default_config(local_db=db)
+        resolved_url = "https://www.youtube.com/watch?v=knU9gRUWCno"
+
+        with (
+            patch.object(config, "LAST_FM_API_PREMIUM", False),
+            patch.object(preprocessing, "ARTIST_LIST", ["The Strokes"]),
+        ):
+            match1 = pipeline.execute(
+                original_query="someday the strokes",
+                resolved_title="The Strokes - Someday (Official Video)",
+                resolved_url=resolved_url,
+                verbose=False,
+            )
+
+        self.assertEqual(
+            match1,
+            {"name": "Someday", "artist": "The Strokes", "album": "Is This It"},
+        )
+
+        # Stored under yt:<video_id>, not raw query text
+        hit_url, cached_url = db.get_cached_match(resolved_url)
+        self.assertTrue(hit_url)
+        self.assertEqual(cached_url["name"], "Someday")
+        hit_text, _ = db.get_cached_match("someday the strokes")
+        self.assertFalse(hit_text)
+
+        # A typo'd query resolving to the same video hits the yt:<video_id> cache without uncached search
+        with patch.object(pipeline, "_execute_uncached") as uncached:
+            match2 = pipeline.execute(
+                original_query="somday strokes",
+                resolved_title="Completely Different Title",
+                resolved_url="https://youtu.be/knU9gRUWCno",
+                verbose=False,
+            )
+        uncached.assert_not_called()
+        self.assertEqual(match2, match1)
+
+    def test_pipeline_resolved_url_cache_priority_and_query_fallback(self):
+        db = LocalTrackDB(self.db_path)
+        db.upsert_cached_match(
+            query="somday strokes",
+            track="Legacy Query Match",
+            artist="The Strokes",
+            source="local",
+            is_manual=False,
+        )
+        pipeline = TrackPipeline.from_default_config(local_db=db)
+
+        # Without a yt:<video_id> entry, falls back to existing query-keyed entry
+        with patch.object(pipeline, "_execute_uncached") as uncached:
+            fallback_match = pipeline.execute(
+                original_query="somday strokes",
+                resolved_title="The Strokes - Someday",
+                resolved_url="https://www.youtube.com/watch?v=knU9gRUWCno",
+                verbose=False,
+            )
+        uncached.assert_not_called()
+        self.assertEqual(fallback_match["name"], "Legacy Query Match")
+
+        # Once a yt:<video_id> entry exists, it takes priority over the plain-text query entry
+        db.upsert_cached_match(
+            query="https://www.youtube.com/watch?v=knU9gRUWCno",
+            track="Someday",
+            artist="The Strokes",
+            album="Is This It",
+            source="manual",
+            is_manual=True,
+        )
+        with patch.object(pipeline, "_execute_uncached") as uncached:
+            url_match = pipeline.execute(
+                original_query="somday strokes",
+                resolved_title="The Strokes - Someday",
+                resolved_url="https://www.youtube.com/watch?v=knU9gRUWCno",
+                verbose=False,
+            )
+        uncached.assert_not_called()
+        self.assertEqual(
+            url_match,
+            {"name": "Someday", "artist": "The Strokes", "album": "Is This It"},
+        )
+
+    def test_manual_no_match_by_youtube_url_blocks_plain_text_play(self):
+        db = LocalTrackDB(self.db_path)
+        db.upsert_cached_match(
+            query="https://www.youtube.com/watch?v=Tx7Uf6H6Be0",
+            track=None,
+            artist=None,
+            source="no_match",
+            is_manual=True,
+        )
+        pipeline = TrackPipeline.from_default_config(local_db=db)
+
+        with patch.object(pipeline, "_execute_uncached") as uncached:
+            result = pipeline.execute(
+                original_query="funny podcast clip",
+                resolved_title="Funny Podcast Clip",
+                resolved_url="https://www.youtube.com/watch?v=Tx7Uf6H6Be0",
+                verbose=False,
+            )
+        uncached.assert_not_called()
+        self.assertIsNone(result)
+
+    def test_build_from_csvs_priority_cutoffs_and_allow_split(self):
+        hp_csv = self._write_csv(
+            "lastfmstats-primaryuser-december-2026.csv",
+            [
+                ("The Beatles", "Let It Be", "Across the Universe"),
+                ("The Beatles", "Abbey Road", "Something"),
+                ("One Play HP Artist", "Album", "Rare HP Song"),
+            ],
+        )
+        lp_csv = self._write_csv(
+            "lastfmstats-otheruser-december-2026.csv",
+            [
+                # Low-priority artist with 5 plays (>= 5 -> allow_split=1)
+                ("Popular Secondary", "Alb", "Hit Song"),
+                ("Popular Secondary", "Alb", "Hit Song"),
+                ("Popular Secondary", "Alb", "Hit Song"),
+                ("Popular Secondary", "Alb", "Hit Song"),
+                ("Popular Secondary", "Alb", "Hit Song"),
+                # Low-priority artist with 3 plays (< 5 -> allow_split=0, track kept because >= 2)
+                ("Shae Universe", "EP", "Real Track"),
+                ("Shae Universe", "EP", "Real Track"),
+                ("Shae Universe", "EP", "One Play B-Side"),
+                # Low-priority artist with only 1 play (track dropped, artist dropped)
+                ("Garbage Artist", "Alb", "Single Play"),
+            ],
+        )
+
+        db = LocalTrackDB(self.db_path)
+        stats = db.build_from_csvs(
+            [hp_csv, lp_csv],
+            high_priority_sources=["primaryuser"],
+            min_track_scrobbles_high_priority=1,
+            min_track_scrobbles_low_priority=2,
+            min_artist_scrobbles_high_priority=2,
+            min_artist_scrobbles_low_priority=5,
+        )
+
+        # Kept tracks: 2 Beatles + 1 One Play HP + 1 Popular Secondary + 1 Shae Universe (2 plays) = 5
+        # Dropped tracks: Shae Universe's 1-play B-Side + Garbage Artist's 1-play track = 2
+        self.assertEqual(stats["unique_tracks"], 5)
+        self.assertEqual(stats["tracks_dropped"], 2)
+        self.assertEqual(stats["unique_artists"], 4)
+        self.assertEqual(stats["split_artists"], 2)
+
+        split_artists = set(db.get_split_artists())
+        self.assertEqual(split_artists, {"The Beatles", "Popular Secondary"})
+        all_artists = set(db.get_all_artists())
+        self.assertIn("Shae Universe", all_artists)
+        self.assertIn("One Play HP Artist", all_artists)
+        self.assertNotIn("Garbage Artist", all_artists)
+
+        # Pipeline uses DB split_artists: Shae Universe is NOT split, but still matches unsplit
+        pipeline = TrackPipeline.from_default_config(local_db=db)
+        with patch.object(config, "LAST_FM_API_PREMIUM", False):
+            # "across the universe" should NOT falsely split into Shae Universe
+            m_beatles = pipeline.execute("across the universe", "Across the Universe", verbose=False)
+            self.assertEqual(m_beatles["artist"], "The Beatles")
+            # Rare artist with allow_split=0 still matches via unsplit search
+            m_rare = pipeline.execute("shae universe real track", "Shae Universe - Real Track", verbose=False)
+            self.assertEqual(m_rare["artist"], "Shae Universe")
+            self.assertEqual(m_rare["name"], "Real Track")
 
 
 if __name__ == "__main__":

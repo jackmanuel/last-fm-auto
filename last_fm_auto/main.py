@@ -68,6 +68,12 @@ def get_youtube_channel(song: sqlite3.Row) -> str | None:
     """Returns the YouTube channel name stored by python-music-bot."""
     return str(song['channel_name']) if song['channel_name'] else None
 
+def get_resolved_url(song: sqlite3.Row) -> str | None:
+    """Returns the resolved URL stored by python-music-bot, if present."""
+    if 'resolved_url' not in song.keys():
+        return None
+    return str(song['resolved_url']) if song['resolved_url'] else None
+
 def get_playing_song(guild_id: str | None) -> sqlite3.Row | None:
     """Fetches the most recent playing song within the configured scope."""
     guild_filter, params = _guild_filter(guild_id)
@@ -106,7 +112,8 @@ def process_now_playing(pipeline_inst: pipeline.TrackPipeline, last_fm_now_playi
     best_track = pipeline_inst.execute(
         playing_song['query'],
         playing_song['resolved_title'],
-        youtube_channel=get_youtube_channel(playing_song)
+        youtube_channel=get_youtube_channel(playing_song),
+        resolved_url=get_resolved_url(playing_song),
     )
 
     processed_tracks_cache[request_id] = best_track
@@ -165,7 +172,8 @@ def process_new_songs(pipeline_inst: pipeline.TrackPipeline, processed_tracks_ca
             best_track = pipeline_inst.execute(
                 song['query'],
                 song['resolved_title'],
-                youtube_channel=get_youtube_channel(song)
+                youtube_channel=get_youtube_channel(song),
+                resolved_url=get_resolved_url(song),
             )
             if best_track:
                 track_name = best_track.get('name')

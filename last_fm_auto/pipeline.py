@@ -52,6 +52,22 @@ class TrackPipeline:
         """
         return 'youtube.com' in query.lower() or 'youtu.be' in query.lower()
 
+    def _get_split_artists(self) -> List[str]:
+        """Returns artists allowed for query splitting (prefers SQLite artists table)."""
+        if self.local_db is not None:
+            db_artists = self.local_db.get_split_artists()
+            if db_artists:
+                return db_artists
+        return preprocessing.ARTIST_LIST
+
+    def _get_channel_artists(self) -> List[str]:
+        """Returns all known artists for strict YouTube channel matching."""
+        if self.local_db is not None:
+            db_artists = self.local_db.get_all_artists()
+            if db_artists:
+                return db_artists
+        return preprocessing.ARTIST_LIST
+
     def find_match_in_local_db(self, track: str, artist: Optional[str] = None, verbose: bool = True) -> Optional[Dict]:
         """Searches for the best matching track in the local SQLite DB (or legacy track list)."""
         query_for_log = f"{artist} - {track}" if artist else track
@@ -177,7 +193,7 @@ class TrackPipeline:
         Returns a match if found, None otherwise.
         """
         log.info(f"Attempting to split query '{query}' into track and artist.")
-        split_query = preprocessing.split_artist_track(query, preprocessing.ARTIST_LIST)
+        split_query = preprocessing.split_artist_track(query, self._get_split_artists())
         
         if split_query.get("artist"):
             log.info(f"Query split into Artist: '{split_query['artist']}' and Track: '{split_query['track']}'")
@@ -240,7 +256,7 @@ class TrackPipeline:
         get expanded into duplicated text.
         """
         cleaned_original_query = preprocessing.clean_youtube_title(original_query)
-        raw_split = preprocessing.split_artist_track(cleaned_original_query, preprocessing.ARTIST_LIST)
+        raw_split = preprocessing.split_artist_track(cleaned_original_query, self._get_split_artists())
 
         if raw_split.get("artist"):
             return [cleaned_original_query]
@@ -258,21 +274,28 @@ class TrackPipeline:
         original_query: str,
         resolved_title: str,
         youtube_channel: Optional[str] = None,
-        verbose: bool = True
+        verbose: bool = True,
+        resolved_url: Optional[str] = None,
     ) -> Optional[Dict]:
         """
-        Main pipeline entry point. Checks persistent query_cache first, then
+        Main pipeline entry point. Checks persistent query_cache first (by
+        resolved_url when available, then original_query / resolved_title), then
         cleans inputs and tries multiple strategies to find the best track match.
         """
         if self.local_db is not None:
-            cache_hit, cached_match = self.local_db.get_cached_match(original_query, resolved_title)
+            cache_hit, cached_match = self.local_db.get_cached_match(
+                original_query,
+                resolved_title,
+                resolved_url=resolved_url,
+            )
             if cache_hit:
+                cache_label = (resolved_url or "").strip() or original_query or resolved_title
                 if cached_match is None:
-                    log.info(f"Query cache hit (explicit no_match) for '{original_query or resolved_title}'.")
+                    log.info(f"Query cache hit (explicit no_match) for '{cache_label}'.")
                     return None
                 tag = "manual" if cached_match.get("is_manual") else "auto"
                 log.info(
-                    f"Query cache hit ({tag}) for '{original_query or resolved_title}': "
+                    f"Query cache hit ({tag}) for '{cache_label}': "
                     f"'{cached_match['name']}', '{cached_match['artist']}'"
                 )
                 result = {"name": cached_match["name"], "artist": cached_match["artist"]}
@@ -288,7 +311,7 @@ class TrackPipeline:
         )
 
         if match and self.local_db is not None:
-            cache_query = original_query or resolved_title
+            cache_query = (resolved_url or "").strip() or original_query or resolved_title
             if cache_query:
                 self.local_db.upsert_cached_match(
                     query=cache_query,
@@ -314,7 +337,7 @@ class TrackPipeline:
         if is_youtube_url and youtube_channel:
             channel_match = preprocessing.match_youtube_channel_artist(
                 youtube_channel,
-                preprocessing.ARTIST_LIST
+                self._get_channel_artists()
             )
             if channel_match.get("artist"):
                 channel_artist_hint = channel_match["artist"]
@@ -358,7 +381,7 @@ class TrackPipeline:
                 log.info(f"Using resolved title as primary query: '{cleaned_resolved_title}'")
 
             if channel_artist_hint:
-                title_split = preprocessing.split_artist_track(cleaned_resolved_title, preprocessing.ARTIST_LIST)
+                title_split = preprocessing.split_artist_track(cleaned_resolved_title, self._get_split_artists())
                 if title_split.get("artist"):
                     log.info(
                         f"Resolved title already contains artist signal '{title_split['artist']}'. "
@@ -378,7 +401,7 @@ class TrackPipeline:
                 return match
 
             if channel_artist_hint:
-                title_split = preprocessing.split_artist_track(cleaned_resolved_title, preprocessing.ARTIST_LIST)
+                title_split = preprocessing.split_artist_track(cleaned_resolved_title, self._get_split_artists())
                 if title_split.get("artist") and not preprocessing.is_same_artist(title_split["artist"], channel_artist_hint):
                     log.info(
                         f"Normal title strategies failed. Trying YouTube channel artist hint "

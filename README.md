@@ -212,7 +212,43 @@ Run these development, testing, and data preparation scripts with `python -m` fr
     ```bash
     python -m scripts.curate_comma_artists
     ```
-*   **Build the Local Track Database (Optional)**:
+*   **Build the SQLite Local Track Database**:
+    Build `data/local_tracks.db` (tracks, FTS5 index, unified artists table) from your source CSVs. Rebuilds preserve `query_cache`, `scrobble_history`, `scrobble_audits`, and any manually added tracks (`is_manual = 1`), and bump `catalogue_version` in `db_metadata`. For details on the required CSV format, see `data/README.md`.
+    ```bash
+    python -m scripts.build_local_db
+    ```
+*   **Manage Query Cache Overrides**:
+    Inspect, manually map, reject (`--no-match`), or delete entries in `query_cache` (`data/local_tracks.db`). Manual overrides (`is_manual = 1`) are protected from automatic overwrites.
+    ```bash
+    python -m scripts.set_match list
+    python -m scripts.set_match set --query "https://www.youtube.com/watch?v=example" --artist "Artist" --track "Track"
+    python -m scripts.set_match set --query "https://www.youtube.com/watch?v=example" --no-match
+    ```
+*   **Audit Scrobble History & Cache Accuracy**:
+    Completed scrobble attempts are logged immutably to `scrobble_history` (with `match_source`, `code_version`, `catalogue_version`, and `api_enabled`). Auditing is split into local review and explicit application so mistakes are never scrobbled immediately:
+    ```bash
+    # 1. Interactively verify or correct unreviewed scrobbles (local only; warns with fuzzy suggestions if a track is not in the DB)
+    python scripts/audit_scrobbles.py review
+
+    # 2. Inspect queued query_cache overrides, Last.fm submissions (<14 days), and manual browser deletions
+    python scripts/audit_scrobbles.py pending
+
+    # 3. Fix or delete an audit entry before applying
+    python scripts/audit_scrobbles.py edit <request_id>
+
+    # 4. Confirm and write query_cache overrides + submit eligible replacement scrobbles to Last.fm
+    python scripts/audit_scrobbles.py apply [--add-missing-tracks] [--skip-lastfm]
+
+    # 5. Mark bad scrobbles as applied after deleting them in the Last.fm web UI
+    python scripts/audit_scrobbles.py mark-deleted <request_id>
+
+    # Audit existing automatic query_cache entries using context from music_log.db
+    python scripts/audit_scrobbles.py review-cache
+
+    # View accuracy and catalogue-coverage metrics (overall and excluding missing_from_db)
+    python scripts/audit_scrobbles.py stats
+    ```
+*   **Build the Legacy JSON Track List (Optional)**:
     Generate a local searchable JSON file from your source CSVs. For details on the required CSV format, see `data/README.md`.
     ```bash
     python -m scripts.build_searchable_tracks

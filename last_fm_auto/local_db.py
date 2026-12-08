@@ -9,6 +9,7 @@ Provides:
 from __future__ import annotations
 
 import csv
+import json
 import math
 import re
 import sqlite3
@@ -271,6 +272,7 @@ class LocalTrackDB:
                     track_proc TEXT NOT NULL DEFAULT '',
                     combined_proc TEXT NOT NULL DEFAULT '',
                     scrobble_count INTEGER NOT NULL DEFAULT 1,
+                    is_manual INTEGER NOT NULL DEFAULT 0,
                     UNIQUE(track_norm, artist_norm)
                 );
 
@@ -306,6 +308,48 @@ class LocalTrackDB:
                     is_manual INTEGER NOT NULL DEFAULT 0,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS db_metadata (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS scrobble_history (
+                    request_id INTEGER PRIMARY KEY,
+                    query TEXT NOT NULL DEFAULT '',
+                    resolved_title TEXT NOT NULL DEFAULT '',
+                    channel_name TEXT NOT NULL DEFAULT '',
+                    resolved_url TEXT NOT NULL DEFAULT '',
+                    cache_key TEXT NOT NULL DEFAULT '',
+                    track TEXT,
+                    artist TEXT,
+                    album TEXT NOT NULL DEFAULT '',
+                    match_source TEXT NOT NULL,
+                    scrobble_status TEXT NOT NULL,
+                    scrobble_ts INTEGER,
+                    code_version TEXT NOT NULL DEFAULT '',
+                    catalogue_version TEXT NOT NULL DEFAULT '',
+                    api_enabled INTEGER NOT NULL DEFAULT 0,
+                    recorded_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_scrobble_history_recorded_at ON scrobble_history(recorded_at);
+
+                CREATE TABLE IF NOT EXISTS scrobble_audits (
+                    request_id INTEGER PRIMARY KEY REFERENCES scrobble_history(request_id),
+                    audit_status TEXT NOT NULL,
+                    expected_track TEXT,
+                    expected_artist TEXT,
+                    expected_album TEXT NOT NULL DEFAULT '',
+                    missing_from_db INTEGER NOT NULL DEFAULT 0,
+                    lastfm_status TEXT NOT NULL,
+                    cache_updated INTEGER NOT NULL DEFAULT 0,
+                    notes TEXT NOT NULL DEFAULT '',
+                    audited_at TEXT NOT NULL,
+                    applied_at TEXT
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_scrobble_audits_lastfm_status ON scrobble_audits(lastfm_status);
                 """
             )
             self._migrate_processed_columns(conn)
@@ -318,6 +362,10 @@ class LocalTrackDB:
         existing_cols = {
             row["name"] for row in conn.execute("PRAGMA table_info(tracks)").fetchall()
         }
+        if "is_manual" not in existing_cols:
+            conn.execute("ALTER TABLE tracks ADD COLUMN is_manual INTEGER NOT NULL DEFAULT 0")
+            conn.commit()
+
         required_cols = ("track_clean", "track_clean_norm", "track_proc", "combined_proc")
         added_any = False
         for col in required_cols:
@@ -394,6 +442,47 @@ class LocalTrackDB:
             row = conn.execute("SELECT COUNT(*) FROM query_cache").fetchone()
             return int(row[0]) if row else 0
 
+    def scrobble_history_count(self) -> int:
+        with self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) FROM scrobble_history").fetchone()
+            return int(row[0]) if row else 0
+
+    def get_metadata(self, key: str, default: str = "") -> str:
+        with self._connect() as conn:
+            row = conn.execute("SELECT value FROM db_metadata WHERE key = ?", (key,)).fetchone()
+            return str(row["value"]) if row else default
+
+    def set_metadata(self, key: str, value: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO db_metadata (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (key, str(value)),
+            )
+            conn.commit()
+
+    def get_catalogue_version(self) -> str:
+        return self.get_metadata("catalogue_version", "")
+
+    def find_exact_track(self, track: str, artist: str) -> Optional[Dict[str, Any]]:
+        """Returns the canonical track row matching normalized (track, artist), or None."""
+        track_norm = normalize_text(track)
+        artist_norm = normalize_text(artist)
+        if not track_norm or not artist_norm:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT track, artist, album, scrobble_count, is_manual
+                FROM tracks
+                WHERE track_norm = ? AND artist_norm = ?
+                """,
+                (track_norm, artist_norm),
+            ).fetchone()
+            return dict(row) if row else None
+
     def build_from_csvs(
         self,
         csv_paths: Iterable[Path | str],
@@ -426,6 +515,21 @@ class LocalTrackDB:
         total_rows = 0
         files_used = 0
 
+        # Snapshot manually added tracks so they survive the CSV rebuild.
+        with self._connect() as conn:
+            saved_manual_rows = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT track, artist, album, track_norm, artist_norm, scrobble_count
+                    FROM tracks
+                    WHERE is_manual = 1
+                    """
+                ).fetchall()
+            ]
+        saved_manual_keys = {(r["track_norm"], r["artist_norm"]) for r in saved_manual_rows}
+        source_csv_names: List[str] = []
+
         for raw_path in csv_paths:
             path = Path(raw_path)
             if path.name.casefold() in EXCLUDED_CSV_NAMES:
@@ -436,6 +540,7 @@ class LocalTrackDB:
                 continue
 
             files_used += 1
+            source_csv_names.append(path.name)
             stem_cf = path.stem.casefold()
             is_hp_file = any(tok in stem_cf for tok in hp_tokens) if hp_tokens else False
 
@@ -481,17 +586,20 @@ class LocalTrackDB:
         # Filter tracks: keep >= min_track_scrobbles_high_priority for high-priority artists,
         # and >= min_track_scrobbles_low_priority for low-priority artists.
         records = []
+        kept_track_keys: set[Tuple[str, str]] = set()
         kept_artist_norms: set[str] = set()
         tracks_dropped = 0
         for (track_norm, artist_norm), scrobble_count in counts.items():
+            key = (track_norm, artist_norm)
+            is_manual_track = key in saved_manual_keys
             is_hp_artist = artist_hp_counts.get(artist_norm, 0) > 0
             min_req = min_track_scrobbles_high_priority if is_hp_artist else min_track_scrobbles_low_priority
-            if scrobble_count < min_req:
+            if scrobble_count < min_req and not is_manual_track:
                 tracks_dropped += 1
                 continue
 
-            track_name, artist_name = canonical[(track_norm, artist_norm)]
-            alb_counter = album_counts.get((track_norm, artist_norm))
+            track_name, artist_name = canonical[key]
+            alb_counter = album_counts.get(key)
             best_album = alb_counter.most_common(1)[0][0] if alb_counter else ""
             track_clean, track_clean_norm, track_proc, combined_proc = build_processed_track_fields(
                 track_name, artist_name
@@ -508,9 +616,45 @@ class LocalTrackDB:
                     track_proc,
                     combined_proc,
                     scrobble_count,
+                    1 if is_manual_track else 0,
                 )
             )
+            kept_track_keys.add(key)
             kept_artist_norms.add(artist_norm)
+
+        # Re-insert any manually added tracks that did not appear in the CSVs.
+        manual_tracks_preserved = 0
+        for m in saved_manual_rows:
+            key = (m["track_norm"], m["artist_norm"])
+            manual_tracks_preserved += 1
+            if key in kept_track_keys:
+                continue
+            track_name = m["track"]
+            artist_name = m["artist"]
+            track_clean, track_clean_norm, track_proc, combined_proc = build_processed_track_fields(
+                track_name, artist_name
+            )
+            records.append(
+                (
+                    track_name,
+                    artist_name,
+                    m["album"] or "",
+                    m["track_norm"],
+                    m["artist_norm"],
+                    track_clean,
+                    track_clean_norm,
+                    track_proc,
+                    combined_proc,
+                    max(1, int(m["scrobble_count"])),
+                    1,
+                )
+            )
+            kept_track_keys.add(key)
+            kept_artist_norms.add(m["artist_norm"])
+            if m["artist_norm"] not in canonical_artist:
+                canonical_artist[m["artist_norm"]] = artist_name
+            if artist_total_counts[m["artist_norm"]] == 0:
+                artist_total_counts[m["artist_norm"]] = max(1, int(m["scrobble_count"]))
 
         # Compute end-of-title collision counts across kept tracks for allow_split filtering
         trailing_hits: Counter[str] = Counter()
@@ -564,15 +708,30 @@ class LocalTrackDB:
                 )
             )
 
+        catalogue_version = datetime.now(timezone.utc).isoformat()
+        build_info = json.dumps(
+            {
+                "catalogue_version": catalogue_version,
+                "source_csvs": source_csv_names,
+                "unique_tracks": len(records),
+                "unique_artists": len(artist_records),
+                "manual_tracks_preserved": manual_tracks_preserved,
+                "min_track_scrobbles_high_priority": min_track_scrobbles_high_priority,
+                "min_track_scrobbles_low_priority": min_track_scrobbles_low_priority,
+                "min_artist_scrobbles_high_priority": min_artist_scrobbles_high_priority,
+                "min_artist_scrobbles_low_priority": min_artist_scrobbles_low_priority,
+            }
+        )
+
         with self._connect() as conn:
             conn.execute("DELETE FROM tracks")
             conn.executemany(
                 """
                 INSERT INTO tracks (
                     track, artist, album, track_norm, artist_norm,
-                    track_clean, track_clean_norm, track_proc, combined_proc, scrobble_count
+                    track_clean, track_clean_norm, track_proc, combined_proc, scrobble_count, is_manual
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 records,
             )
@@ -587,6 +746,20 @@ class LocalTrackDB:
                 artist_records,
             )
             conn.execute("INSERT INTO tracks_fts(tracks_fts) VALUES('rebuild')")
+            conn.execute(
+                """
+                INSERT INTO db_metadata (key, value) VALUES ('catalogue_version', ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (catalogue_version,),
+            )
+            conn.execute(
+                """
+                INSERT INTO db_metadata (key, value) VALUES ('catalogue_build_info', ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (build_info,),
+            )
             conn.commit()
 
         self._invalidate_memory_caches()
@@ -597,6 +770,8 @@ class LocalTrackDB:
             "tracks_dropped": tracks_dropped,
             "unique_artists": len(artist_records),
             "split_artists": split_allowed_count,
+            "manual_tracks_preserved": manual_tracks_preserved,
+            "catalogue_version": catalogue_version,
         }
 
     def add_track(
@@ -605,9 +780,11 @@ class LocalTrackDB:
         artist: str,
         album: str = "",
         scrobble_count: int = 1,
+        is_manual: bool = True,
     ) -> bool:
         """
         Inserts or updates a single track in the local DB and refreshes FTS5.
+        Manual tracks (``is_manual=True``) are preserved across CSV rebuilds.
         Returns True if a new track was inserted, False if an existing track was updated.
         """
         track_trimmed = track.strip()
@@ -621,22 +798,24 @@ class LocalTrackDB:
         track_clean, track_clean_norm, track_proc, combined_proc = build_processed_track_fields(
             track_trimmed, artist_trimmed
         )
+        manual_flag = 1 if is_manual else 0
 
         with self._connect() as conn:
             existing = conn.execute(
-                "SELECT id, album, scrobble_count FROM tracks WHERE track_norm = ? AND artist_norm = ?",
+                "SELECT id, album, scrobble_count, is_manual FROM tracks WHERE track_norm = ? AND artist_norm = ?",
                 (track_norm, artist_norm),
             ).fetchone()
 
             if existing:
                 new_album = album_trimmed or existing["album"]
                 new_count = max(int(existing["scrobble_count"]), int(scrobble_count))
+                new_manual = max(int(existing["is_manual"]), manual_flag)
                 conn.execute(
                     """
                     UPDATE tracks
                     SET track = ?, artist = ?, album = ?,
                         track_clean = ?, track_clean_norm = ?, track_proc = ?, combined_proc = ?,
-                        scrobble_count = ?
+                        scrobble_count = ?, is_manual = ?
                     WHERE id = ?
                     """,
                     (
@@ -648,6 +827,7 @@ class LocalTrackDB:
                         track_proc,
                         combined_proc,
                         new_count,
+                        new_manual,
                         existing["id"],
                     ),
                 )
@@ -657,9 +837,9 @@ class LocalTrackDB:
                     """
                     INSERT INTO tracks (
                         track, artist, album, track_norm, artist_norm,
-                        track_clean, track_clean_norm, track_proc, combined_proc, scrobble_count
+                        track_clean, track_clean_norm, track_proc, combined_proc, scrobble_count, is_manual
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         track_trimmed,
@@ -672,6 +852,7 @@ class LocalTrackDB:
                         track_proc,
                         combined_proc,
                         max(1, int(scrobble_count)),
+                        manual_flag,
                     ),
                 )
                 inserted = True
@@ -688,6 +869,15 @@ class LocalTrackDB:
             )
 
             conn.execute("INSERT INTO tracks_fts(tracks_fts) VALUES('rebuild')")
+            if inserted:
+                now_version = datetime.now(timezone.utc).isoformat()
+                conn.execute(
+                    """
+                    INSERT INTO db_metadata (key, value) VALUES ('catalogue_version', ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    (now_version,),
+                )
             conn.commit()
 
         self._invalidate_memory_caches()
@@ -812,17 +1002,324 @@ class LocalTrackDB:
             conn.commit()
             return cur.rowcount > 0
 
-    def list_cached_matches(self, manual_only: bool = False, limit: int = 100) -> List[Dict[str, Any]]:
+    def list_cached_matches(
+        self,
+        manual_only: bool = False,
+        auto_only: bool = False,
+        limit: int = 100,
+    ) -> List[Dict[str, Any]]:
         """Lists entries in ``query_cache``, most recently updated first."""
         sql = "SELECT * FROM query_cache"
         params: List[Any] = []
         if manual_only:
             sql += " WHERE is_manual = 1"
+        elif auto_only:
+            sql += " WHERE is_manual = 0"
         sql += " ORDER BY updated_at DESC LIMIT ?"
         params.append(limit)
         with self._connect() as conn:
             rows = conn.execute(sql, params).fetchall()
             return [dict(r) for r in rows]
+
+    # --- Scrobble History & Audit Methods ---
+
+    def record_scrobble_history(
+        self,
+        request_id: int,
+        query: str,
+        resolved_title: str,
+        channel_name: Optional[str],
+        resolved_url: Optional[str],
+        cache_key: str,
+        track: Optional[str],
+        artist: Optional[str],
+        album: str,
+        match_source: str,
+        scrobble_status: str,
+        scrobble_ts: Optional[int],
+        code_version: str = "",
+        catalogue_version: Optional[str] = None,
+        api_enabled: bool = False,
+    ) -> bool:
+        """
+        Appends an immutable per-play scrobble record to ``scrobble_history``.
+        Uses INSERT OR IGNORE so existing rows for a ``request_id`` are never modified.
+        Returns True if a new row was inserted, False if ``request_id`` already existed.
+        """
+        now = datetime.now(timezone.utc).isoformat()
+        cat_ver = catalogue_version if catalogue_version is not None else self.get_catalogue_version()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO scrobble_history (
+                    request_id, query, resolved_title, channel_name, resolved_url,
+                    cache_key, track, artist, album, match_source, scrobble_status,
+                    scrobble_ts, code_version, catalogue_version, api_enabled, recorded_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(request_id),
+                    (query or "").strip(),
+                    (resolved_title or "").strip(),
+                    (channel_name or "").strip(),
+                    (resolved_url or "").strip(),
+                    (cache_key or "").strip(),
+                    track.strip() if track else None,
+                    artist.strip() if artist else None,
+                    (album or "").strip(),
+                    match_source,
+                    scrobble_status,
+                    int(scrobble_ts) if scrobble_ts is not None else None,
+                    (code_version or "").strip(),
+                    (cat_ver or "").strip(),
+                    1 if api_enabled else 0,
+                    now,
+                ),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+
+    def get_scrobble_history(self, request_id: int) -> Optional[Dict[str, Any]]:
+        """Returns a single immutable scrobble_history row by request_id, or None."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM scrobble_history WHERE request_id = ?",
+                (int(request_id),),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def get_unreviewed_scrobbles(
+        self,
+        limit: int = 100,
+        oldest_first: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """Returns scrobble_history rows that do not yet have an entry in scrobble_audits."""
+        order = "ASC" if oldest_first else "DESC"
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT h.*
+                FROM scrobble_history h
+                LEFT JOIN scrobble_audits a ON a.request_id = h.request_id
+                WHERE a.request_id IS NULL
+                ORDER BY h.request_id {order}
+                LIMIT ?
+                """,
+                (int(limit),),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def upsert_scrobble_audit(
+        self,
+        request_id: int,
+        audit_status: str,
+        expected_track: Optional[str] = None,
+        expected_artist: Optional[str] = None,
+        expected_album: str = "",
+        missing_from_db: bool = False,
+        lastfm_status: str = "not_needed",
+        cache_updated: bool = False,
+        notes: str = "",
+    ) -> None:
+        """Creates or updates an audit entry for a given scrobble_history request_id."""
+        if audit_status not in ("verified", "corrected"):
+            raise ValueError("audit_status must be 'verified' or 'corrected'.")
+        if lastfm_status not in ("not_needed", "pending", "applied", "too_old", "skipped"):
+            raise ValueError("Invalid lastfm_status.")
+
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO scrobble_audits (
+                    request_id, audit_status, expected_track, expected_artist, expected_album,
+                    missing_from_db, lastfm_status, cache_updated, notes, audited_at, applied_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                ON CONFLICT(request_id) DO UPDATE SET
+                    audit_status = excluded.audit_status,
+                    expected_track = excluded.expected_track,
+                    expected_artist = excluded.expected_artist,
+                    expected_album = excluded.expected_album,
+                    missing_from_db = excluded.missing_from_db,
+                    lastfm_status = excluded.lastfm_status,
+                    cache_updated = excluded.cache_updated,
+                    notes = excluded.notes,
+                    audited_at = excluded.audited_at,
+                    applied_at = NULL
+                """,
+                (
+                    int(request_id),
+                    audit_status,
+                    expected_track.strip() if expected_track else None,
+                    expected_artist.strip() if expected_artist else None,
+                    (expected_album or "").strip(),
+                    1 if missing_from_db else 0,
+                    lastfm_status,
+                    1 if cache_updated else 0,
+                    (notes or "").strip(),
+                    now,
+                ),
+            )
+            conn.commit()
+
+    def get_scrobble_audit(self, request_id: int) -> Optional[Dict[str, Any]]:
+        """Returns the audit row joined with its scrobble_history row, or None."""
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    h.*,
+                    a.audit_status,
+                    a.expected_track,
+                    a.expected_artist,
+                    a.expected_album,
+                    a.missing_from_db,
+                    a.lastfm_status,
+                    a.cache_updated,
+                    a.notes,
+                    a.audited_at,
+                    a.applied_at
+                FROM scrobble_audits a
+                JOIN scrobble_history h ON h.request_id = a.request_id
+                WHERE a.request_id = ?
+                """,
+                (int(request_id),),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def delete_scrobble_audit(self, request_id: int) -> bool:
+        """Deletes an audit entry so the scrobble returns to the unreviewed queue."""
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM scrobble_audits WHERE request_id = ?",
+                (int(request_id),),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+
+    def get_pending_audits(self) -> List[Dict[str, Any]]:
+        """
+        Returns corrected audits that still have pending Last.fm remediation
+        or have not yet been synced to query_cache.
+        """
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    h.*,
+                    a.audit_status,
+                    a.expected_track,
+                    a.expected_artist,
+                    a.expected_album,
+                    a.missing_from_db,
+                    a.lastfm_status,
+                    a.cache_updated,
+                    a.notes,
+                    a.audited_at,
+                    a.applied_at
+                FROM scrobble_audits a
+                JOIN scrobble_history h ON h.request_id = a.request_id
+                WHERE a.audit_status = 'corrected'
+                  AND (a.lastfm_status = 'pending' OR a.cache_updated = 0)
+                ORDER BY h.request_id ASC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def update_audit_remediation(
+        self,
+        request_id: int,
+        lastfm_status: Optional[str] = None,
+        cache_updated: Optional[bool] = None,
+        applied_at: Optional[str] = None,
+    ) -> bool:
+        """Updates remediation tracking fields on an existing scrobble_audits row."""
+        updates: List[str] = []
+        params: List[Any] = []
+        if lastfm_status is not None:
+            if lastfm_status not in ("not_needed", "pending", "applied", "too_old", "skipped"):
+                raise ValueError("Invalid lastfm_status.")
+            updates.append("lastfm_status = ?")
+            params.append(lastfm_status)
+        if cache_updated is not None:
+            updates.append("cache_updated = ?")
+            params.append(1 if cache_updated else 0)
+        if applied_at is not None:
+            updates.append("applied_at = ?")
+            params.append(applied_at)
+
+        if not updates:
+            return False
+
+        params.append(int(request_id))
+        with self._connect() as conn:
+            cur = conn.execute(
+                f"UPDATE scrobble_audits SET {', '.join(updates)} WHERE request_id = ?",
+                params,
+            )
+            conn.commit()
+            return cur.rowcount > 0
+
+    def get_audit_stats(self) -> Dict[str, Any]:
+        """Aggregates accuracy and coverage statistics from scrobble_history and scrobble_audits."""
+        with self._connect() as conn:
+            total_history = int(conn.execute("SELECT COUNT(*) FROM scrobble_history").fetchone()[0])
+            total_reviewed = int(conn.execute("SELECT COUNT(*) FROM scrobble_audits").fetchone()[0])
+            verified = int(
+                conn.execute("SELECT COUNT(*) FROM scrobble_audits WHERE audit_status = 'verified'").fetchone()[0]
+            )
+            corrected = int(
+                conn.execute("SELECT COUNT(*) FROM scrobble_audits WHERE audit_status = 'corrected'").fetchone()[0]
+            )
+            missing_from_db = int(
+                conn.execute("SELECT COUNT(*) FROM scrobble_audits WHERE missing_from_db = 1").fetchone()[0]
+            )
+
+            lastfm_rows = conn.execute(
+                "SELECT lastfm_status, COUNT(*) AS cnt FROM scrobble_audits GROUP BY lastfm_status"
+            ).fetchall()
+            lastfm_breakdown = {r["lastfm_status"]: int(r["cnt"]) for r in lastfm_rows}
+
+            def _group_breakdown(column: str) -> List[Dict[str, Any]]:
+                rows = conn.execute(
+                    f"""
+                    SELECT
+                        COALESCE(NULLIF(h.{column}, ''), '(unknown)') AS label,
+                        COUNT(*) AS reviewed,
+                        SUM(CASE WHEN a.audit_status = 'verified' THEN 1 ELSE 0 END) AS verified,
+                        SUM(CASE WHEN a.audit_status = 'corrected' THEN 1 ELSE 0 END) AS corrected,
+                        SUM(CASE WHEN a.missing_from_db = 1 THEN 1 ELSE 0 END) AS missing_from_db
+                    FROM scrobble_audits a
+                    JOIN scrobble_history h ON h.request_id = a.request_id
+                    GROUP BY label
+                    ORDER BY reviewed DESC, label ASC
+                    """
+                ).fetchall()
+                return [
+                    {
+                        "label": r["label"],
+                        "reviewed": int(r["reviewed"]),
+                        "verified": int(r["verified"]),
+                        "corrected": int(r["corrected"]),
+                        "missing_from_db": int(r["missing_from_db"]),
+                    }
+                    for r in rows
+                ]
+
+            return {
+                "total_history": total_history,
+                "total_reviewed": total_reviewed,
+                "unreviewed": max(0, total_history - total_reviewed),
+                "verified": verified,
+                "corrected": corrected,
+                "missing_from_db": missing_from_db,
+                "lastfm_status": lastfm_breakdown,
+                "by_match_source": _group_breakdown("match_source"),
+                "by_code_version": _group_breakdown("code_version"),
+                "by_catalogue_version": _group_breakdown("catalogue_version"),
+            }
 
     # --- Search Methods ---
 

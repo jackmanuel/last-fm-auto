@@ -123,9 +123,11 @@ def main():
     print(f"\nDone in {elapsed:.2f}s ({size_mb:.2f} MB):")
     print(f"  Rows processed:       {stats['total_rows']:,}")
     print(f"  Unique tracks kept:   {stats['unique_tracks']:,} (dropped {stats['tracks_dropped']:,} low-play tracks)")
+    print(f"  Manual tracks kept:   {stats['manual_tracks_preserved']:,}")
     print(f"  Unique artists in DB: {stats['unique_artists']:,}")
     print(f"  Split-enabled artists:{stats['split_artists']:,}")
     print(f"  Preserved cache rows: {existing_cache:,}")
+    print(f"  Catalogue version:    {stats['catalogue_version']}")
 
 
 if __name__ == "__main__":

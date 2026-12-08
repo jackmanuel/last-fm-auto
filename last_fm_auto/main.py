@@ -4,6 +4,7 @@ Main application entry point for the Last.fm Auto Scrobbler.
 Handles command-line arguments, the main processing loop, and database interactions.
 """
 import sqlite3
+import subprocess
 import time
 import sys
 import argparse
@@ -13,8 +14,39 @@ from . import config
 from . import pipeline
 from . import lastfm_client
 from . import preprocessing
-from .local_db import LocalTrackDB
+from .local_db import LocalTrackDB, normalize_cache_key
 from .logger import log
+
+_CODE_VERSION: str | None = None
+
+
+def get_code_version() -> str:
+    """Returns the short git commit SHA (with '-dirty' if modified), cached per process."""
+    global _CODE_VERSION
+    if _CODE_VERSION is not None:
+        return _CODE_VERSION
+    try:
+        sha = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(config.PROJECT_ROOT),
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=5,
+        ).strip()
+        if sha:
+            dirty = subprocess.check_output(
+                ["git", "status", "--porcelain"],
+                cwd=str(config.PROJECT_ROOT),
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=5,
+            ).strip()
+            _CODE_VERSION = f"{sha}-dirty" if dirty else sha
+            return _CODE_VERSION
+    except Exception:
+        pass
+    _CODE_VERSION = "0.1.0"
+    return _CODE_VERSION
 
 # Load local SQLite track DB if present; otherwise fall back to legacy JSON list
 LOCAL_DB: LocalTrackDB | None = LocalTrackDB(config.LOCAL_DB_FILE) if config.LOCAL_DB_FILE.exists() else None
@@ -109,14 +141,20 @@ def process_now_playing(pipeline_inst: pipeline.TrackPipeline, last_fm_now_playi
 
     request_id = playing_song['request_id']
     log.info(f"--- New song detected, processing: {request_id} ---")
+    resolved_url = get_resolved_url(playing_song)
     best_track = pipeline_inst.execute(
         playing_song['query'],
         playing_song['resolved_title'],
         youtube_channel=get_youtube_channel(playing_song),
-        resolved_url=get_resolved_url(playing_song),
+        resolved_url=resolved_url,
     )
 
-    processed_tracks_cache[request_id] = best_track
+    fallback_cache_query = (resolved_url or "").strip() or (playing_song['query'] or "") or (playing_song['resolved_title'] or "")
+    processed_tracks_cache[request_id] = {
+        "match": best_track,
+        "match_source": getattr(pipeline_inst, "last_match_source", "no_match" if not best_track else "local"),
+        "cache_key": getattr(pipeline_inst, "last_cache_key", "") or (normalize_cache_key(fallback_cache_query) if fallback_cache_query else ""),
+    }
     log.info(f"Cached processed info for request_id: {request_id}")
 
     updated_track_info = {
@@ -149,19 +187,57 @@ def process_new_songs(pipeline_inst: pipeline.TrackPipeline, processed_tracks_ca
 
     log.info(f"Found {len(new_songs)} new song(s) to process.")
 
+    candidate_db = getattr(pipeline_inst, "local_db", None)
+    history_db = candidate_db if isinstance(candidate_db, LocalTrackDB) else None
+    code_version = get_code_version()
+
     for song in new_songs:
         request_id = song['request_id']
         log.info(f"--- Processing Song ID: {request_id} ---")
         
         track_name, artist_name, album_name = None, None, None
+        youtube_channel = get_youtube_channel(song)
+        resolved_url = get_resolved_url(song)
+        fallback_cache_query = (resolved_url or "").strip() or (song['query'] or "") or (song['resolved_title'] or "")
+        cache_key = normalize_cache_key(fallback_cache_query) if fallback_cache_query else ""
+        match_source = "no_match"
+
+        start_ts_utc = datetime.fromisoformat(song['play_start_timestamp']).replace(tzinfo=timezone.utc)
+        calculated_ts = int(start_ts_utc.timestamp()) + song['duration']
+        current_ts = int(datetime.now(timezone.utc).timestamp())
+        scrobble_ts = min(calculated_ts, current_ts)
 
         if request_id in processed_tracks_cache:
             log.info(f"Using cached info for scrobbling request_id: {request_id}")
-            cached_info = processed_tracks_cache.pop(request_id)
-            
+            cached_entry = processed_tracks_cache.pop(request_id)
+            if isinstance(cached_entry, dict) and "match" in cached_entry:
+                cached_info = cached_entry["match"]
+                match_source = cached_entry.get("match_source") or ("no_match" if cached_info is None else "local")
+                cache_key = cached_entry.get("cache_key") or cache_key
+            else:
+                cached_info = cached_entry
+                match_source = "no_match" if cached_info is None else "local"
+
             if cached_info is None:
                 log.warning("Cached result was a failure. Marking as failed.")
                 update_song_scrobble_status(request_id, 'failed')
+                if history_db is not None:
+                    history_db.record_scrobble_history(
+                        request_id=request_id,
+                        query=song['query'],
+                        resolved_title=song['resolved_title'],
+                        channel_name=youtube_channel,
+                        resolved_url=resolved_url,
+                        cache_key=cache_key,
+                        track=None,
+                        artist=None,
+                        album="",
+                        match_source=match_source,
+                        scrobble_status='failed',
+                        scrobble_ts=scrobble_ts,
+                        code_version=code_version,
+                        api_enabled=config.LAST_FM_API_PREMIUM,
+                    )
                 continue
 
             track_name = cached_info.get('name')
@@ -172,26 +248,42 @@ def process_new_songs(pipeline_inst: pipeline.TrackPipeline, processed_tracks_ca
             best_track = pipeline_inst.execute(
                 song['query'],
                 song['resolved_title'],
-                youtube_channel=get_youtube_channel(song),
-                resolved_url=get_resolved_url(song),
+                youtube_channel=youtube_channel,
+                resolved_url=resolved_url,
             )
+            match_source = getattr(pipeline_inst, "last_match_source", "no_match" if not best_track else "local")
+            cache_key = getattr(pipeline_inst, "last_cache_key", "") or cache_key
             if best_track:
                 track_name = best_track.get('name')
                 artist_name = best_track.get('artist')
                 album_name = best_track.get('album')
 
         if track_name and artist_name:
-            start_ts_utc = datetime.fromisoformat(song['play_start_timestamp']).replace(tzinfo=timezone.utc)
-            calculated_ts = int(start_ts_utc.timestamp()) + song['duration']
-
-            current_ts = int(datetime.now(timezone.utc).timestamp())
-            scrobble_ts = min(calculated_ts, current_ts)
-            
             scrobble_result = lastfm_client.scrobble_track(track_name, artist_name, scrobble_ts, album_name)
-            update_song_scrobble_status(song['request_id'], 'scrobbled' if scrobble_result else 'failed')
+            final_status = 'scrobbled' if scrobble_result else 'failed'
+            update_song_scrobble_status(request_id, final_status)
         else:
             log.warning("No suitable track found to scrobble.")
-            update_song_scrobble_status(song['request_id'], 'failed')
+            final_status = 'failed'
+            update_song_scrobble_status(request_id, final_status)
+
+        if history_db is not None:
+            history_db.record_scrobble_history(
+                request_id=request_id,
+                query=song['query'],
+                resolved_title=song['resolved_title'],
+                channel_name=youtube_channel,
+                resolved_url=resolved_url,
+                cache_key=cache_key,
+                track=track_name,
+                artist=artist_name,
+                album=album_name or "",
+                match_source=match_source,
+                scrobble_status=final_status,
+                scrobble_ts=scrobble_ts,
+                code_version=code_version,
+                api_enabled=config.LAST_FM_API_PREMIUM,
+            )
             
     return len(new_songs)
 

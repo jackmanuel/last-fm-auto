@@ -8,7 +8,7 @@ from . import lastfm_client
 from . import scoring
 from . import preprocessing
 from . import config
-from .local_db import LocalTrackDB
+from .local_db import LocalTrackDB, normalize_cache_key
 from .logger import log
 
 class TrackPipeline:
@@ -23,6 +23,9 @@ class TrackPipeline:
         self.config = config
         self.searchable_tracks = searchable_tracks or []
         self.local_db = local_db
+        self.last_match_source: str = "no_match"
+        self.last_cache_key: str = ""
+        self._last_uncached_source: str = "no_match"
 
     @classmethod
     def from_default_config(
@@ -88,6 +91,7 @@ class TrackPipeline:
                 result = {"name": db_match["name"], "artist": db_match["artist"]}
                 if db_match.get("album"):
                     result["album"] = db_match["album"]
+                self._last_uncached_source = "local"
                 log.info(
                     f"Found suitable track in local DB for '{query_for_log}': "
                     f"'{result['name']}', '{result['artist']}' "
@@ -124,6 +128,7 @@ class TrackPipeline:
                     best_match["album"] = track_info["album"]
 
         if best_match and max_similarity >= threshold:
+            self._last_uncached_source = "local"
             log.info(
                 f"Found suitable track in local DB for '{query_for_log}': "
                 f"'{best_match['name']}', '{best_match['artist']}' "
@@ -163,6 +168,7 @@ class TrackPipeline:
                 if track_info and track_info.get('album'):
                     best_track['album'] = track_info['album']
                     log.info(f"Found album: '{best_track['album']}'")
+                self._last_uncached_source = "api"
                 return best_track
 
             return None
@@ -282,6 +288,9 @@ class TrackPipeline:
         resolved_url when available, then original_query / resolved_title), then
         cleans inputs and tries multiple strategies to find the best track match.
         """
+        cache_query = (resolved_url or "").strip() or original_query or resolved_title
+        self.last_cache_key = normalize_cache_key(cache_query) if cache_query else ""
+
         if self.local_db is not None:
             cache_hit, cached_match = self.local_db.get_cached_match(
                 original_query,
@@ -289,11 +298,13 @@ class TrackPipeline:
                 resolved_url=resolved_url,
             )
             if cache_hit:
-                cache_label = (resolved_url or "").strip() or original_query or resolved_title
+                cache_label = cache_query
                 if cached_match is None:
+                    self.last_match_source = "cache_no_match"
                     log.info(f"Query cache hit (explicit no_match) for '{cache_label}'.")
                     return None
                 tag = "manual" if cached_match.get("is_manual") else "auto"
+                self.last_match_source = "cache_manual" if cached_match.get("is_manual") else "cache_auto"
                 log.info(
                     f"Query cache hit ({tag}) for '{cache_label}': "
                     f"'{cached_match['name']}', '{cached_match['artist']}'"
@@ -303,22 +314,23 @@ class TrackPipeline:
                     result["album"] = cached_match["album"]
                 return result
 
+        self._last_uncached_source = "no_match"
         match = self._execute_uncached(
             original_query=original_query,
             resolved_title=resolved_title,
             youtube_channel=youtube_channel,
             verbose=verbose,
         )
+        self.last_match_source = self._last_uncached_source if match else "no_match"
 
         if match and self.local_db is not None:
-            cache_query = (resolved_url or "").strip() or original_query or resolved_title
             if cache_query:
                 self.local_db.upsert_cached_match(
                     query=cache_query,
                     track=match.get("name"),
                     artist=match.get("artist"),
                     album=match.get("album", ""),
-                    source="local",
+                    source=self.last_match_source,
                     is_manual=False,
                 )
 

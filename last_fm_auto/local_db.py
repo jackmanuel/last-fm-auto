@@ -1077,8 +1077,47 @@ class LocalTrackDB:
                     now,
                 ),
             )
+            inserted = cur.rowcount > 0
+            if inserted and match_source == "cache_manual":
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO scrobble_audits (
+                        request_id, audit_status, expected_track, expected_artist, expected_album,
+                        missing_from_db, lastfm_status, cache_updated, notes, audited_at, applied_at
+                    )
+                    VALUES (?, 'verified', NULL, NULL, '', 0, 'not_needed', 1, 'auto-verified (cache_manual)', ?, NULL)
+                    """,
+                    (int(request_id), now),
+                )
             conn.commit()
-            return cur.rowcount > 0
+            return inserted
+
+    def auto_verify_cache_manual(self) -> int:
+        """
+        Automatically marks any unreviewed ``scrobble_history`` rows with
+        ``match_source = 'cache_manual'`` as ``verified`` in ``scrobble_audits``.
+        Returns the number of rows auto-verified.
+        """
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO scrobble_audits (
+                    request_id, audit_status, expected_track, expected_artist, expected_album,
+                    missing_from_db, lastfm_status, cache_updated, notes, audited_at, applied_at
+                )
+                SELECT
+                    h.request_id, 'verified', NULL, NULL, '', 0, 'not_needed', 1,
+                    'auto-verified (cache_manual)', ?, NULL
+                FROM scrobble_history h
+                LEFT JOIN scrobble_audits a ON a.request_id = h.request_id
+                WHERE a.request_id IS NULL
+                  AND h.match_source = 'cache_manual'
+                """,
+                (now,),
+            )
+            conn.commit()
+            return int(cur.rowcount)
 
     def get_scrobble_history(self, request_id: int) -> Optional[Dict[str, Any]]:
         """Returns a single immutable scrobble_history row by request_id, or None."""

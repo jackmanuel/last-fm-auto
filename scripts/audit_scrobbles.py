@@ -354,6 +354,10 @@ def cmd_review(
     input_fn: Callable[[str], str] = input,
     output_fn: Callable[[str], None] = print,
 ) -> None:
+    auto_verified = db.auto_verify_cache_manual()
+    if auto_verified:
+        output_fn(f"Auto-verified {auto_verified} cache_manual scrobble(s).")
+
     rows = db.get_unreviewed_scrobbles(limit=limit, oldest_first=not newest_first)
     if not rows:
         output_fn("No unreviewed scrobbles found.")

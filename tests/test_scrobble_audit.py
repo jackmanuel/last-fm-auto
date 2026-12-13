@@ -455,6 +455,48 @@ class ScrobbleHistoryAndAuditTests(unittest.TestCase):
             self.assertEqual(m_fa["artist"], "Fiona Apple")
             self.assertTrue(m_fa["is_manual"])
 
+    def test_cache_manual_auto_verifies_on_record_and_review(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = LocalTrackDB(Path(tmpdir) / "tracks.db")
+            # New cache_manual row is auto-verified at record time
+            db.record_scrobble_history(
+                request_id=10,
+                query="someday strokes",
+                resolved_title="The Strokes - Someday",
+                channel_name="The Strokes",
+                resolved_url="https://www.youtube.com/watch?v=knU9gRUWCno",
+                cache_key="yt:knU9gRUWCno",
+                track="Someday",
+                artist="The Strokes",
+                album="Is This It",
+                match_source="cache_manual",
+                scrobble_status="scrobbled",
+                scrobble_ts=1790000000,
+            )
+            audit = db.get_scrobble_audit(10)
+            self.assertIsNotNone(audit)
+            self.assertEqual(audit["audit_status"], "verified")
+            self.assertEqual(audit["lastfm_status"], "not_needed")
+            self.assertEqual(audit["cache_updated"], 1)
+            self.assertEqual(len(db.get_unreviewed_scrobbles()), 0)
+
+            # Existing pre-change unreviewed cache_manual row is auto-verified by cmd_review
+            db.delete_scrobble_audit(10)
+            self.assertEqual(len(db.get_unreviewed_scrobbles()), 1)
+
+            out: list[str] = []
+            audit_scrobbles.cmd_review(
+                db,
+                limit=50,
+                newest_first=False,
+                music_log_path=None,
+                input_fn=lambda _: "q",
+                output_fn=out.append,
+            )
+            self.assertTrue(any("Auto-verified 1 cache_manual" in line for line in out))
+            self.assertEqual(db.get_scrobble_audit(10)["audit_status"], "verified")
+            self.assertEqual(len(db.get_unreviewed_scrobbles()), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

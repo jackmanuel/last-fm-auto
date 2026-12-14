@@ -462,6 +462,65 @@ class LocalTrackDBTests(unittest.TestCase):
         self.assertTrue(cache_hit)
         self.assertEqual(cached["name"], "Saved")
 
+    def test_auto_cache_guard_skips_mismatched_and_qualifier_videos(self):
+        db = LocalTrackDB(self.db_path)
+        db.add_track("Mr. Grieves", "Pixies", "Doolittle", scrobble_count=20)
+        db.add_track("Stargazing", "The Neighbourhood", "Hard to Imagine", scrobble_count=20)
+        db.add_track("expectations", "Olivia Rodrigo", "album", scrobble_count=20)
+        db.add_track("Live or Die", "Noah Cyrus", "album", scrobble_count=20)
+
+        pipeline = TrackPipeline.from_default_config(local_db=db)
+
+        with patch.object(config, "LAST_FM_API_PREMIUM", False):
+            # 1. yt-dlp mismatch: matches Pixies from query, but YT video is deadmau5 -> skip auto-cache
+            m1 = pipeline.execute(
+                original_query="mr greiver pixies",
+                resolved_title="deadmau5 ft. Gerard Way - Professional Griefers (Official Video)",
+                youtube_channel="deadmau5",
+                resolved_url="https://www.youtube.com/watch?v=Hr2Bc5qMhE4",
+                verbose=False,
+            )
+            self.assertIsNotNone(m1)
+            self.assertEqual(m1["artist"], "Pixies")
+            self.assertEqual(db.get_cached_match("https://www.youtube.com/watch?v=Hr2Bc5qMhE4"), (False, None))
+
+            # 2. Title-only wrong artist: YT video is Myles Smith, pipeline matched The Neighbourhood -> skip auto-cache
+            m2 = pipeline.execute(
+                original_query="stargazing",
+                resolved_title="Myles Smith - Stargazing",
+                youtube_channel="LatinHype",
+                resolved_url="https://www.youtube.com/watch?v=aaaaaaaaaaa",
+                verbose=False,
+            )
+            self.assertIsNotNone(m2)
+            self.assertEqual(m2["artist"], "The Neighbourhood")
+            self.assertEqual(db.get_cached_match("https://www.youtube.com/watch?v=aaaaaaaaaaa"), (False, None))
+
+            # 3. Unmatched qualifier (feat. Chappell Roan) on YT video -> skip auto-cache
+            m3 = pipeline.execute(
+                original_query="expectations olivia rodrigo",
+                resolved_title="Olivia Rodrigo - expectations (feat. Chappell Roan) (Official Music Video)",
+                youtube_channel="Olivia Rodrigo",
+                resolved_url="https://www.youtube.com/watch?v=gsZauX8gwxo",
+                verbose=False,
+            )
+            self.assertIsNotNone(m3)
+            self.assertEqual(m3["name"], "expectations")
+            self.assertEqual(db.get_cached_match("https://www.youtube.com/watch?v=gsZauX8gwxo"), (False, None))
+
+            # 4. Track whose own title contains "Live" should still cache normally
+            m4 = pipeline.execute(
+                original_query="live or die noah cyrus",
+                resolved_title="Noah Cyrus - Live or Die (Official Video)",
+                youtube_channel="Noah Cyrus",
+                resolved_url="https://www.youtube.com/watch?v=bbbbbbbbbbb",
+                verbose=False,
+            )
+            self.assertIsNotNone(m4)
+            hit, cached = db.get_cached_match("https://www.youtube.com/watch?v=bbbbbbbbbbb")
+            self.assertTrue(hit)
+            self.assertEqual(cached["name"], "Live or Die")
+
 
 if __name__ == "__main__":
     unittest.main()

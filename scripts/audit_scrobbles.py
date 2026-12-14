@@ -29,6 +29,23 @@ from last_fm_auto import config, lastfm_client
 from last_fm_auto.local_db import LocalTrackDB
 
 LASTFM_MAX_AGE_SECONDS = 14 * 24 * 60 * 60
+EXCLUDE_REASON_CHOICES = {
+    "1": "yt_mismatch",
+    "2": "bad_query",
+    "3": "other",
+}
+
+
+def prompt_exclude_reason(
+    input_fn: Callable[[str], str] = input,
+) -> str:
+    """Prompts for an exclusion reason via quick picker or custom label."""
+    raw = input_fn(
+        "  Exclude reason ([1] yt_mismatch / [2] bad_query / [3] other, or custom): "
+    ).strip()
+    if not raw:
+        return "other"
+    return EXCLUDE_REASON_CHOICES.get(raw.lower(), raw)
 
 
 def is_scrobble_too_old(scrobble_ts: Optional[int], now_ts: Optional[int] = None) -> bool:
@@ -299,11 +316,11 @@ def review_single_row(
 ) -> str:
     """
     Interactively reviews one ``scrobble_history`` row.
-    Returns one of ``'verified'``, ``'corrected'``, ``'skipped'``, or ``'quit'``.
+    Returns one of ``'verified'``, ``'corrected'``, ``'excluded'``, ``'skipped'``, or ``'quit'``.
     """
     display_history_entry(row, music_log_row=music_log_row, output_fn=output_fn, now_ts=now_ts)
     while True:
-        action = input_fn("Action: [v]erify / [c]orrect / [s]kip / [q]uit: ").strip().lower()
+        action = input_fn("Action: [v]erify / [c]orrect / [e]xclude / [s]kip / [q]uit: ").strip().lower()
         if action in ("q", "quit"):
             return "quit"
         if action in ("s", "skip", ""):
@@ -343,7 +360,57 @@ def review_single_row(
                 f"(lastfm_status={lastfm_status}; run 'apply' when ready)."
             )
             return "corrected"
-        output_fn("  Please enter 'v', 'c', 's', or 'q'.")
+        if action in ("e", "exclude"):
+            reason = prompt_exclude_reason(input_fn=input_fn)
+            queue_fix = input_fn("  Also queue a cache/Last.fm correction? [y/N]: ").strip().lower()
+            if queue_fix in ("y", "yes"):
+                exp_artist, exp_track, exp_album, missing = prompt_correction_track(
+                    db, input_fn=input_fn, output_fn=output_fn
+                )
+                cache_only = (
+                    input_fn("  Cache-only override (skip Last.fm remediation)? [y/N]: ")
+                    .strip()
+                    .lower()
+                    in ("y", "yes")
+                )
+                notes = input_fn("  Notes (optional): ").strip()
+                lastfm_status = (
+                    "not_needed"
+                    if cache_only
+                    else compute_initial_lastfm_status(row, exp_artist, exp_track, now_ts=now_ts)
+                )
+                db.upsert_scrobble_audit(
+                    request_id=row["request_id"],
+                    audit_status="corrected",
+                    expected_track=exp_track,
+                    expected_artist=exp_artist,
+                    expected_album=exp_album,
+                    missing_from_db=missing,
+                    excluded=True,
+                    exclude_reason=reason,
+                    lastfm_status=lastfm_status,
+                    cache_updated=False,
+                    notes=notes,
+                )
+                target = f"{exp_artist} - {exp_track}" if (exp_artist and exp_track) else "<NO SCROBBLE>"
+                output_fn(
+                    f"  Marked request {row['request_id']} as EXCLUDED ({reason}) with correction -> "
+                    f"{target} (lastfm_status={lastfm_status}; run 'apply' when ready)."
+                )
+            else:
+                notes = input_fn("  Notes (optional): ").strip()
+                db.upsert_scrobble_audit(
+                    request_id=row["request_id"],
+                    audit_status="verified",
+                    excluded=True,
+                    exclude_reason=reason,
+                    lastfm_status="not_needed",
+                    cache_updated=True,
+                    notes=notes,
+                )
+                output_fn(f"  Marked request {row['request_id']} as EXCLUDED ({reason}).")
+            return "excluded"
+        output_fn("  Please enter 'v', 'c', 'e', 's', or 'q'.")
 
 
 def cmd_review(
@@ -366,7 +433,7 @@ def cmd_review(
     music_log_map = fetch_music_log_context(music_log_path, [int(r["request_id"]) for r in rows])
     output_fn(f"Starting review of {len(rows)} unreviewed scrobble(s). Nothing is sent to Last.fm during review.")
 
-    counts = {"verified": 0, "corrected": 0, "skipped": 0}
+    counts = {"verified": 0, "corrected": 0, "excluded": 0, "skipped": 0}
     for row in rows:
         outcome = review_single_row(
             db,
@@ -381,9 +448,9 @@ def cmd_review(
 
     output_fn(
         f"\nReview session ended: {counts['verified']} verified, "
-        f"{counts['corrected']} corrected, {counts['skipped']} skipped."
+        f"{counts['corrected']} corrected, {counts['excluded']} excluded, {counts['skipped']} skipped."
     )
-    if counts["corrected"] > 0:
+    if counts["corrected"] > 0 or (counts["excluded"] > 0 and db.get_pending_audits()):
         output_fn("Run `python scripts/audit_scrobbles.py pending` to inspect queued changes before applying.")
 
 
@@ -391,7 +458,7 @@ def review_single_cache_row(
     db: LocalTrackDB,
     row: Dict[str, Any],
     music_log_plays: Optional[List[Dict[str, Any]]] = None,
-    add_missing_tracks: bool = False,
+    add_missing_tracks: bool = True,
     input_fn: Callable[[str], str] = input,
     output_fn: Callable[[str], None] = print,
 ) -> str:
@@ -618,8 +685,13 @@ def cmd_edit(
 
     existing = db.get_scrobble_audit(request_id)
     if existing:
+        excl_str = (
+            f", excluded=1 ({existing['exclude_reason'] or 'other'})"
+            if existing.get("excluded")
+            else ""
+        )
         output_fn(
-            f"Current audit for request_id={request_id}: status={existing['audit_status']}, "
+            f"Current audit for request_id={request_id}: status={existing['audit_status']}{excl_str}, "
             f"expected={existing['expected_artist']} - {existing['expected_track']}, "
             f"missing_from_db={existing['missing_from_db']}, "
             f"lastfm_status={existing['lastfm_status']}, cache_updated={existing['cache_updated']}"
@@ -637,7 +709,7 @@ def cmd_edit(
 
 def apply_pending_audits(
     db: LocalTrackDB,
-    add_missing_tracks: bool = False,
+    add_missing_tracks: bool = True,
     skip_lastfm: bool = False,
     assume_yes: bool = False,
     scrobble_fn: Callable[[str, str, int, Optional[str]], bool] = lastfm_client.scrobble_track,
@@ -802,15 +874,17 @@ def _print_breakdown(title: str, rows: List[Dict[str, Any]], output_fn: Callable
         return
     output_fn(f"\n{title}:")
     for r in rows:
-        reviewed = r["reviewed"]
+        evaluated = r.get("evaluated", r["reviewed"] - r.get("excluded", 0))
+        excluded = r.get("excluded", 0)
         verified = r["verified"]
         missing = r["missing_from_db"]
-        overall_acc = (100.0 * verified / reviewed) if reviewed else 0.0
-        in_cat = reviewed - missing
+        overall_acc = (100.0 * verified / evaluated) if evaluated else 0.0
+        in_cat = evaluated - missing
         in_cat_acc = (100.0 * verified / in_cat) if in_cat > 0 else 0.0
+        excl_tag = f" excl={excluded:<3}" if excluded else ""
         output_fn(
-            f"  {r['label']:<28} reviewed={reviewed:<4} verified={verified:<4} "
-            f"corrected={r['corrected']:<4} missing_db={missing:<3} "
+            f"  {r['label']:<28} evaluated={evaluated:<4} verified={verified:<4} "
+            f"corrected={r['corrected']:<4} missing_db={missing:<3}{excl_tag} "
             f"acc={overall_acc:5.1f}% (in-catalogue={in_cat_acc:5.1f}%)"
         )
 
@@ -818,21 +892,31 @@ def _print_breakdown(title: str, rows: List[Dict[str, Any]], output_fn: Callable
 def cmd_stats(db: LocalTrackDB, output_fn: Callable[[str], None] = print) -> None:
     stats = db.get_audit_stats()
     reviewed = stats["total_reviewed"]
+    excluded = stats.get("excluded", 0)
+    evaluated = stats.get("total_evaluated", reviewed - excluded)
     verified = stats["verified"]
     missing = stats["missing_from_db"]
-    in_cat = reviewed - missing
+    in_cat = evaluated - missing
 
-    output_fn(f"Scrobble History: {stats['total_history']} total ({reviewed} reviewed, {stats['unreviewed']} unreviewed)")
-    if reviewed:
-        overall_acc = 100.0 * verified / reviewed
+    excl_summary = f", {excluded} excluded" if excluded else ""
+    output_fn(
+        f"Scrobble History: {stats['total_history']} total "
+        f"({reviewed} reviewed{excl_summary}, {stats['unreviewed']} unreviewed)"
+    )
+    if evaluated:
+        overall_acc = 100.0 * verified / evaluated
         in_cat_acc = (100.0 * verified / in_cat) if in_cat > 0 else 0.0
+        excl_note = f" [{excluded} excluded]" if excluded else ""
         output_fn(
-            f"Overall Accuracy: {verified}/{reviewed} ({overall_acc:.1f}%)"
+            f"Overall Accuracy: {verified}/{evaluated} ({overall_acc:.1f}%){excl_note}"
         )
         output_fn(
             f"In-Catalogue Acc: {verified}/{in_cat} ({in_cat_acc:.1f}%) "
             f"[excluding {missing} missing_from_db]"
         )
+    if excluded and stats.get("exclude_reasons"):
+        reason_parts = [f"{k}={v}" for k, v in sorted(stats["exclude_reasons"].items())]
+        output_fn(f"Excluded Reasons: {', '.join(reason_parts)}")
     if stats["lastfm_status"]:
         parts = [f"{k}={v}" for k, v in sorted(stats["lastfm_status"].items())]
         output_fn(f"Last.fm Status:   {', '.join(parts)}")
@@ -873,9 +957,11 @@ def main() -> None:
         help="Also include entries already locked with is_manual=1.",
     )
     p_rc.add_argument(
-        "--add-missing-tracks",
-        action="store_true",
-        help="Also add confirmed missing tracks to the local tracks table when correcting.",
+        "--no-add-missing-tracks",
+        dest="add_missing_tracks",
+        action="store_false",
+        default=True,
+        help="Do not add confirmed missing tracks to the local tracks table when correcting.",
     )
 
     sub.add_parser("pending", help="List pending corrections before applying.")
@@ -886,9 +972,11 @@ def main() -> None:
 
     p_apply = sub.add_parser("apply", help="Apply pending query_cache updates and Last.fm scrobbles.")
     p_apply.add_argument(
-        "--add-missing-tracks",
-        action="store_true",
-        help="Also add confirmed missing_from_db tracks to the local tracks table (preserved across CSV rebuilds).",
+        "--no-add-missing-tracks",
+        dest="add_missing_tracks",
+        action="store_false",
+        default=True,
+        help="Do not add confirmed missing_from_db tracks to the local tracks table.",
     )
     p_apply.add_argument(
         "--skip-lastfm",

@@ -2,14 +2,80 @@
 """
 Orchestrates the track matching pipeline, coordinating local and remote search strategies.
 """
-from typing import Optional, Dict, List
+from typing import Optional, Dict, List, Tuple
+import re
 from rapidfuzz import fuzz, utils
 from . import lastfm_client
 from . import scoring
 from . import preprocessing
 from . import config
-from .local_db import LocalTrackDB, normalize_cache_key
+from .local_db import LocalTrackDB, normalize_cache_key, strip_track_noise
 from .logger import log
+
+_CACHE_QUALIFIER_PATTERNS: Tuple[Tuple[str, re.Pattern, Optional[re.Pattern]], ...] = (
+    (
+        "feat",
+        re.compile(r"\b(?:feat\.?|ft\.?|featuring)\b", re.IGNORECASE),
+        re.compile(r"\b(?:feat\.?|ft\.?|featuring|with)\b", re.IGNORECASE),
+    ),
+    ("remix", re.compile(r"\bremix\b", re.IGNORECASE), None),
+    ("live", re.compile(r"\blive\b", re.IGNORECASE), None),
+    ("acoustic", re.compile(r"\bacoustic\b", re.IGNORECASE), None),
+    ("cover", re.compile(r"\bcover\b", re.IGNORECASE), None),
+    ("instrumental", re.compile(r"\binstrumental\b", re.IGNORECASE), None),
+    ("karaoke", re.compile(r"\bkaraoke\b", re.IGNORECASE), None),
+    ("demo", re.compile(r"\bdemo\b", re.IGNORECASE), None),
+    ("sped_up", re.compile(r"\bsped\s*up\b", re.IGNORECASE), None),
+    ("slowed", re.compile(r"\bslowed\b", re.IGNORECASE), None),
+    ("nightcore", re.compile(r"\bnightcore\b", re.IGNORECASE), None),
+)
+
+
+def evaluate_auto_cache_guard(
+    match: Dict[str, str],
+    resolved_title: Optional[str],
+    youtube_channel: Optional[str] = None,
+    min_similarity: float = config.AUTO_CACHE_SIMILARITY_THRESHOLD,
+) -> Tuple[bool, str]:
+    """
+    Verifies that a pipeline match agrees with the resolved YouTube metadata
+    before automatically writing it to ``query_cache``.
+
+    Returns ``(should_cache, reason)`` where ``reason`` is empty when allowed.
+    """
+    cleaned_yt = preprocessing.clean_youtube_title(resolved_title or "").strip()
+    if not cleaned_yt:
+        return True, ""
+
+    matched_track = (match.get("name") or "").strip()
+    matched_artist = (match.get("artist") or "").strip()
+    if not matched_track or not matched_artist:
+        return False, "incomplete match"
+
+    yt_with_channel = f"{cleaned_yt} {youtube_channel.strip()}" if youtube_channel else cleaned_yt
+    track_clean = strip_track_noise(matched_track) or matched_track
+
+    track_sim = fuzz.token_set_ratio(track_clean, cleaned_yt, processor=utils.default_process)
+    artist_sim = fuzz.partial_ratio(matched_artist, yt_with_channel, processor=utils.default_process)
+
+    if min(track_sim, artist_sim) < min_similarity:
+        return (
+            False,
+            f"low YouTube agreement (track={track_sim:.1f}%, artist={artist_sim:.1f}%, "
+            f"threshold={min_similarity:.1f}%)",
+        )
+
+    matched_text = f"{matched_artist} {matched_track}"
+    for label, yt_pattern, match_pattern in _CACHE_QUALIFIER_PATTERNS:
+        if yt_pattern.search(cleaned_yt):
+            target_pattern = match_pattern or yt_pattern
+            if not target_pattern.search(matched_text):
+                return (
+                    False,
+                    f"unmatched YouTube qualifier '{label}' in '{cleaned_yt}'",
+                )
+
+    return True, ""
 
 class TrackPipeline:
     """Orchestrates the track matching pipeline with configurable strategies"""
@@ -40,7 +106,8 @@ class TrackPipeline:
             'LOCAL_WEIGHT_POPULARITY': config.LOCAL_WEIGHT_POPULARITY,
             'WEIGHT_SIMILARITY': config.WEIGHT_SIMILARITY,
             'WEIGHT_POPULARITY': config.WEIGHT_POPULARITY,
-            'POPULARITY_THRESHOLD': config.POPULARITY_THRESHOLD
+            'POPULARITY_THRESHOLD': config.POPULARITY_THRESHOLD,
+            'AUTO_CACHE_SIMILARITY_THRESHOLD': config.AUTO_CACHE_SIMILARITY_THRESHOLD,
         }
         return cls(
             config=pipeline_config,
@@ -325,14 +392,30 @@ class TrackPipeline:
 
         if match and self.local_db is not None:
             if cache_query:
-                self.local_db.upsert_cached_match(
-                    query=cache_query,
-                    track=match.get("name"),
-                    artist=match.get("artist"),
-                    album=match.get("album", ""),
-                    source=self.last_match_source,
-                    is_manual=False,
+                min_cache_sim = self.config.get(
+                    'AUTO_CACHE_SIMILARITY_THRESHOLD',
+                    config.AUTO_CACHE_SIMILARITY_THRESHOLD,
                 )
+                allow_cache, skip_reason = evaluate_auto_cache_guard(
+                    match=match,
+                    resolved_title=resolved_title,
+                    youtube_channel=youtube_channel,
+                    min_similarity=min_cache_sim,
+                )
+                if allow_cache:
+                    self.local_db.upsert_cached_match(
+                        query=cache_query,
+                        track=match.get("name"),
+                        artist=match.get("artist"),
+                        album=match.get("album", ""),
+                        source=self.last_match_source,
+                        is_manual=False,
+                    )
+                else:
+                    log.info(
+                        f"Skipping auto-cache for '{cache_query}' -> "
+                        f"'{match.get('artist')} - {match.get('name')}': {skip_reason}."
+                    )
 
         return match
 

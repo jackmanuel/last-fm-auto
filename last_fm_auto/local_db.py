@@ -342,6 +342,8 @@ class LocalTrackDB:
                     expected_artist TEXT,
                     expected_album TEXT NOT NULL DEFAULT '',
                     missing_from_db INTEGER NOT NULL DEFAULT 0,
+                    excluded INTEGER NOT NULL DEFAULT 0,
+                    exclude_reason TEXT NOT NULL DEFAULT '',
                     lastfm_status TEXT NOT NULL,
                     cache_updated INTEGER NOT NULL DEFAULT 0,
                     notes TEXT NOT NULL DEFAULT '',
@@ -1157,6 +1159,8 @@ class LocalTrackDB:
         expected_artist: Optional[str] = None,
         expected_album: str = "",
         missing_from_db: bool = False,
+        excluded: bool = False,
+        exclude_reason: str = "",
         lastfm_status: str = "not_needed",
         cache_updated: bool = False,
         notes: str = "",
@@ -1167,21 +1171,25 @@ class LocalTrackDB:
         if lastfm_status not in ("not_needed", "pending", "applied", "too_old", "skipped"):
             raise ValueError("Invalid lastfm_status.")
 
+        clean_reason = (exclude_reason or "").strip() if excluded else ""
         now = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT INTO scrobble_audits (
                     request_id, audit_status, expected_track, expected_artist, expected_album,
-                    missing_from_db, lastfm_status, cache_updated, notes, audited_at, applied_at
+                    missing_from_db, excluded, exclude_reason, lastfm_status, cache_updated,
+                    notes, audited_at, applied_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
                 ON CONFLICT(request_id) DO UPDATE SET
                     audit_status = excluded.audit_status,
                     expected_track = excluded.expected_track,
                     expected_artist = excluded.expected_artist,
                     expected_album = excluded.expected_album,
                     missing_from_db = excluded.missing_from_db,
+                    excluded = excluded.excluded,
+                    exclude_reason = excluded.exclude_reason,
                     lastfm_status = excluded.lastfm_status,
                     cache_updated = excluded.cache_updated,
                     notes = excluded.notes,
@@ -1195,6 +1203,8 @@ class LocalTrackDB:
                     expected_artist.strip() if expected_artist else None,
                     (expected_album or "").strip(),
                     1 if missing_from_db else 0,
+                    1 if excluded else 0,
+                    clean_reason,
                     lastfm_status,
                     1 if cache_updated else 0,
                     (notes or "").strip(),
@@ -1215,6 +1225,8 @@ class LocalTrackDB:
                     a.expected_artist,
                     a.expected_album,
                     a.missing_from_db,
+                    a.excluded,
+                    a.exclude_reason,
                     a.lastfm_status,
                     a.cache_updated,
                     a.notes,
@@ -1253,6 +1265,8 @@ class LocalTrackDB:
                     a.expected_artist,
                     a.expected_album,
                     a.missing_from_db,
+                    a.excluded,
+                    a.exclude_reason,
                     a.lastfm_status,
                     a.cache_updated,
                     a.notes,
@@ -1306,15 +1320,34 @@ class LocalTrackDB:
         with self._connect() as conn:
             total_history = int(conn.execute("SELECT COUNT(*) FROM scrobble_history").fetchone()[0])
             total_reviewed = int(conn.execute("SELECT COUNT(*) FROM scrobble_audits").fetchone()[0])
+            excluded = int(
+                conn.execute("SELECT COUNT(*) FROM scrobble_audits WHERE excluded = 1").fetchone()[0]
+            )
             verified = int(
-                conn.execute("SELECT COUNT(*) FROM scrobble_audits WHERE audit_status = 'verified'").fetchone()[0]
+                conn.execute(
+                    "SELECT COUNT(*) FROM scrobble_audits WHERE audit_status = 'verified' AND excluded = 0"
+                ).fetchone()[0]
             )
             corrected = int(
-                conn.execute("SELECT COUNT(*) FROM scrobble_audits WHERE audit_status = 'corrected'").fetchone()[0]
+                conn.execute(
+                    "SELECT COUNT(*) FROM scrobble_audits WHERE audit_status = 'corrected' AND excluded = 0"
+                ).fetchone()[0]
             )
             missing_from_db = int(
-                conn.execute("SELECT COUNT(*) FROM scrobble_audits WHERE missing_from_db = 1").fetchone()[0]
+                conn.execute(
+                    "SELECT COUNT(*) FROM scrobble_audits WHERE missing_from_db = 1 AND excluded = 0"
+                ).fetchone()[0]
             )
+
+            exclude_reason_rows = conn.execute(
+                """
+                SELECT COALESCE(NULLIF(exclude_reason, ''), 'other') AS reason, COUNT(*) AS cnt
+                FROM scrobble_audits
+                WHERE excluded = 1
+                GROUP BY reason
+                """
+            ).fetchall()
+            exclude_reasons = {r["reason"]: int(r["cnt"]) for r in exclude_reason_rows}
 
             lastfm_rows = conn.execute(
                 "SELECT lastfm_status, COUNT(*) AS cnt FROM scrobble_audits GROUP BY lastfm_status"
@@ -1327,9 +1360,10 @@ class LocalTrackDB:
                     SELECT
                         COALESCE(NULLIF(h.{column}, ''), '(unknown)') AS label,
                         COUNT(*) AS reviewed,
-                        SUM(CASE WHEN a.audit_status = 'verified' THEN 1 ELSE 0 END) AS verified,
-                        SUM(CASE WHEN a.audit_status = 'corrected' THEN 1 ELSE 0 END) AS corrected,
-                        SUM(CASE WHEN a.missing_from_db = 1 THEN 1 ELSE 0 END) AS missing_from_db
+                        SUM(CASE WHEN a.excluded = 1 THEN 1 ELSE 0 END) AS excluded,
+                        SUM(CASE WHEN a.audit_status = 'verified' AND a.excluded = 0 THEN 1 ELSE 0 END) AS verified,
+                        SUM(CASE WHEN a.audit_status = 'corrected' AND a.excluded = 0 THEN 1 ELSE 0 END) AS corrected,
+                        SUM(CASE WHEN a.missing_from_db = 1 AND a.excluded = 0 THEN 1 ELSE 0 END) AS missing_from_db
                     FROM scrobble_audits a
                     JOIN scrobble_history h ON h.request_id = a.request_id
                     GROUP BY label
@@ -1340,6 +1374,8 @@ class LocalTrackDB:
                     {
                         "label": r["label"],
                         "reviewed": int(r["reviewed"]),
+                        "excluded": int(r["excluded"]),
+                        "evaluated": int(r["reviewed"]) - int(r["excluded"]),
                         "verified": int(r["verified"]),
                         "corrected": int(r["corrected"]),
                         "missing_from_db": int(r["missing_from_db"]),
@@ -1350,6 +1386,9 @@ class LocalTrackDB:
             return {
                 "total_history": total_history,
                 "total_reviewed": total_reviewed,
+                "total_evaluated": max(0, total_reviewed - excluded),
+                "excluded": excluded,
+                "exclude_reasons": exclude_reasons,
                 "unreviewed": max(0, total_history - total_reviewed),
                 "verified": verified,
                 "corrected": corrected,

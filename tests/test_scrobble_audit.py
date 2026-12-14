@@ -497,6 +497,134 @@ class ScrobbleHistoryAndAuditTests(unittest.TestCase):
             self.assertEqual(db.get_scrobble_audit(10)["audit_status"], "verified")
             self.assertEqual(len(db.get_unreviewed_scrobbles()), 0)
 
+    def test_exclude_workflow_and_stats_filtering(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = LocalTrackDB(Path(tmpdir) / "local.db")
+            now_ts = 1796886000
+
+            # 1. Normal verified scrobble
+            db.record_scrobble_history(
+                request_id=101,
+                query="someday the strokes",
+                resolved_title="The Strokes - Someday",
+                channel_name="The Strokes",
+                resolved_url="https://www.youtube.com/watch?v=knU9gRUWCno",
+                cache_key="yt:knU9gRUWCno",
+                track="Someday",
+                artist="The Strokes",
+                album="Is This It",
+                match_source="local",
+                scrobble_status="scrobbled",
+                scrobble_ts=now_ts,
+            )
+            # 2. yt-dlp mismatch (exclude + cache-only correction)
+            db.record_scrobble_history(
+                request_id=102,
+                query="mr greiver pixies",
+                resolved_title="deadmau5 ft. Gerard Way - Professional Griefers (Official Video)",
+                channel_name="deadmau5",
+                resolved_url="https://www.youtube.com/watch?v=Hr2Bc5qMhE4",
+                cache_key="yt:Hr2Bc5qMhE4",
+                track="Mr. Grieves",
+                artist="Pixies",
+                album="Doolittle",
+                match_source="local",
+                scrobble_status="scrobbled",
+                scrobble_ts=now_ts,
+            )
+            # 3. Bad query (exclude without correction)
+            db.record_scrobble_history(
+                request_id=103,
+                query="all the time beatles",
+                resolved_title="Any Time At All (Remastered 2009)",
+                channel_name="The Beatles",
+                resolved_url="https://www.youtube.com/watch?v=WuB7F-gRdJo",
+                cache_key="yt:WuB7F-gRdJo",
+                track="Both All the Time",
+                artist="Faye Webster",
+                album="",
+                match_source="local",
+                scrobble_status="scrobbled",
+                scrobble_ts=now_ts,
+            )
+
+            def _inputs(values):
+                it = iter(values)
+                return lambda _prompt="": next(it)
+
+            # Verify #101
+            out1: list[str] = []
+            res1 = audit_scrobbles.review_single_row(
+                db,
+                db.get_scrobble_history(101),
+                input_fn=_inputs(["v"]),
+                output_fn=out1.append,
+                now_ts=now_ts,
+            )
+            self.assertEqual(res1, "verified")
+
+            # Exclude #102 with yt_mismatch + cache-only override
+            out2: list[str] = []
+            res2 = audit_scrobbles.review_single_row(
+                db,
+                db.get_scrobble_history(102),
+                input_fn=_inputs([
+                    "e",
+                    "1",                # yt_mismatch
+                    "y",                # also queue correction
+                    "deadmau5",         # expected artist
+                    "Professional Griefers",  # expected track
+                    "",                 # expected album
+                    "y",                # confirm missing from DB
+                    "y",                # cache-only (skip Last.fm)
+                    "yt-dlp picked deadmau5",
+                ]),
+                output_fn=out2.append,
+                now_ts=now_ts,
+            )
+            self.assertEqual(res2, "excluded")
+            audit_102 = db.get_scrobble_audit(102)
+            self.assertEqual(audit_102["excluded"], 1)
+            self.assertEqual(audit_102["exclude_reason"], "yt_mismatch")
+            self.assertEqual(audit_102["audit_status"], "corrected")
+            self.assertEqual(audit_102["lastfm_status"], "not_needed")
+            self.assertEqual(audit_102["cache_updated"], 0)
+
+            # Pending should include #102 for cache update (no Last.fm submission)
+            pending = db.get_pending_audits()
+            self.assertEqual([r["request_id"] for r in pending], [102])
+
+            # Exclude #103 with bad_query and no remediation
+            out3: list[str] = []
+            res3 = audit_scrobbles.review_single_row(
+                db,
+                db.get_scrobble_history(103),
+                input_fn=_inputs(["e", "2", "n", "non-existent song"]),
+                output_fn=out3.append,
+                now_ts=now_ts,
+            )
+            self.assertEqual(res3, "excluded")
+            audit_103 = db.get_scrobble_audit(103)
+            self.assertEqual(audit_103["excluded"], 1)
+            self.assertEqual(audit_103["exclude_reason"], "bad_query")
+            self.assertEqual(audit_103["cache_updated"], 1)
+
+            # Stats should exclude #102 and #103 from accuracy denominator
+            stats = db.get_audit_stats()
+            self.assertEqual(stats["total_reviewed"], 3)
+            self.assertEqual(stats["excluded"], 2)
+            self.assertEqual(stats["total_evaluated"], 1)
+            self.assertEqual(stats["verified"], 1)
+            self.assertEqual(stats["corrected"], 0)
+            self.assertEqual(stats["missing_from_db"], 0)
+            self.assertEqual(stats["exclude_reasons"], {"bad_query": 1, "yt_mismatch": 1})
+
+            stats_out: list[str] = []
+            audit_scrobbles.cmd_stats(db, output_fn=stats_out.append)
+            joined = "\n".join(stats_out)
+            self.assertIn("Overall Accuracy: 1/1 (100.0%) [2 excluded]", joined)
+            self.assertIn("Excluded Reasons: bad_query=1, yt_mismatch=1", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

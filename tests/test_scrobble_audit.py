@@ -1,7 +1,7 @@
 import sqlite3
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -624,6 +624,141 @@ class ScrobbleHistoryAndAuditTests(unittest.TestCase):
             joined = "\n".join(stats_out)
             self.assertIn("Overall Accuracy: 1/1 (100.0%) [2 excluded]", joined)
             self.assertIn("Excluded Reasons: bad_query=1, yt_mismatch=1", joined)
+
+    def test_format_timestamp_matches_lastfm_format_and_local_timezone(self):
+        pct = timezone(timedelta(hours=-7), name="PCT")
+        # Reference "now": 2026-12-19 16:27:00 PCT
+        now_dt = datetime(2026, 12, 19, 16, 27, 0, tzinfo=pct)
+        now_ts = int(now_dt.timestamp())
+
+        # None timestamp
+        self.assertEqual(audit_scrobbles.format_timestamp(None, now_ts=now_ts, tz=pct), "(unknown timestamp)")
+
+        # < 60 seconds -> just now
+        ts_30s = now_ts - 30
+        self.assertEqual(
+            audit_scrobbles.format_timestamp(ts_30s, now_ts=now_ts, tz=pct),
+            "2026-12-19 16:26:30 PCT (just now)",
+        )
+
+        # 1 minute ago (singular)
+        ts_1m = now_ts - 60
+        self.assertEqual(
+            audit_scrobbles.format_timestamp(ts_1m, now_ts=now_ts, tz=pct),
+            "2026-12-19 16:26:00 PCT (1 minute ago)",
+        )
+
+        # 59 minutes ago (plural)
+        ts_59m = now_ts - (59 * 60 + 59)
+        self.assertEqual(
+            audit_scrobbles.format_timestamp(ts_59m, now_ts=now_ts, tz=pct),
+            "2026-12-19 15:27:01 PCT (59 minutes ago)",
+        )
+
+        # 1 hour ago (singular, starting at 60 minutes)
+        ts_1h = now_ts - 3600
+        self.assertEqual(
+            audit_scrobbles.format_timestamp(ts_1h, now_ts=now_ts, tz=pct),
+            "2026-12-19 15:27:00 PCT (1 hour ago)",
+        )
+
+        # 23 hours ago (plural, up to < 24 hours)
+        ts_23h = now_ts - (23 * 3600)
+        self.assertEqual(
+            audit_scrobbles.format_timestamp(ts_23h, now_ts=now_ts, tz=pct),
+            "2026-12-18 17:27:00 PCT (23 hours ago)",
+        )
+
+        # >= 24 hours -> "18 Dec 2:45pm" in local time (matches Last.fm screenshot)
+        dt_245pm = datetime(2026, 12, 18, 14, 45, 0, tzinfo=pct)
+        self.assertEqual(
+            audit_scrobbles.format_timestamp(int(dt_245pm.timestamp()), now_ts=now_ts, tz=pct),
+            "2026-12-18 14:45:00 PCT (18 Dec 2:45pm)",
+        )
+
+        # Single-digit day and midnight (12:05am)
+        dt_midnight = datetime(2026, 12, 5, 0, 5, 0, tzinfo=pct)
+        self.assertEqual(
+            audit_scrobbles.format_timestamp(int(dt_midnight.timestamp()), now_ts=now_ts, tz=pct),
+            "2026-12-05 00:05:00 PCT (5 Dec 12:05am) [>14d - TOO OLD FOR LAST.FM]",
+        )
+
+        # Noon (12:00pm)
+        dt_noon = datetime(2026, 12, 17, 12, 0, 0, tzinfo=pct)
+        self.assertEqual(
+            audit_scrobbles.format_timestamp(int(dt_noon.timestamp()), now_ts=now_ts, tz=pct),
+            "2026-12-17 12:00:00 PCT (17 Dec 12:00pm)",
+        )
+
+        # Dynamic system timezone (tz=None) matches datetime.fromtimestamp().astimezone()
+        expected_local = datetime.fromtimestamp(int(dt_245pm.timestamp())).astimezone()
+        expected_tz_label = expected_local.tzname() or expected_local.strftime("%z")
+        dynamic_out = audit_scrobbles.format_timestamp(int(dt_245pm.timestamp()), now_ts=now_ts)
+        self.assertIn(expected_local.strftime("%Y-%m-%d %H:%M:%S"), dynamic_out)
+        self.assertIn(expected_tz_label, dynamic_out)
+
+    def test_unreviewed_and_pending_scrobbles_sort_newest_first(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = LocalTrackDB(Path(tmpdir) / "local_tracks.db")
+            base_ts = 1797700000
+
+            for req_id, offset in ((10, 0), (11, 3600), (12, 7200)):
+                db.record_scrobble_history(
+                    request_id=req_id,
+                    query=f"song {req_id}",
+                    resolved_title=f"Artist - Song {req_id}",
+                    channel_name="Artist",
+                    resolved_url=f"https://www.youtube.com/watch?v=vid{req_id:08d}",
+                    cache_key=f"yt:vid{req_id:08d}",
+                    track=f"Song {req_id}",
+                    artist="Artist",
+                    album="Album",
+                    match_source="local",
+                    scrobble_status="scrobbled",
+                    scrobble_ts=base_ts + offset,
+                )
+
+            # Default unreviewed order is newest first
+            unreviewed_desc = db.get_unreviewed_scrobbles()
+            self.assertEqual([r["request_id"] for r in unreviewed_desc], [12, 11, 10])
+
+            # Explicit oldest_first=True reverses the order
+            unreviewed_asc = db.get_unreviewed_scrobbles(oldest_first=True)
+            self.assertEqual([r["request_id"] for r in unreviewed_asc], [10, 11, 12])
+
+            # cmd_review defaults to newest first
+            seen_ids: list[int] = []
+            answers = iter(["s", "s", "s"])
+            audit_scrobbles.cmd_review(
+                db,
+                limit=10,
+                input_fn=lambda _: next(answers),
+                output_fn=lambda line: seen_ids.append(int(line.split()[-1])) if line.startswith("Request ID:") else None,
+            )
+            self.assertEqual(seen_ids, [12, 11, 10])
+
+            # Mark all three as corrected with pending Last.fm remediation
+            for req_id in (10, 11, 12):
+                db.upsert_scrobble_audit(
+                    request_id=req_id,
+                    audit_status="corrected",
+                    expected_artist="Right Artist",
+                    expected_track=f"Right Song {req_id}",
+                    lastfm_status="pending",
+                    cache_updated=False,
+                )
+
+            pending = db.get_pending_audits()
+            self.assertEqual([r["request_id"] for r in pending], [12, 11, 10])
+
+            # cmd_pending prints deletions newest first
+            pending_out: list[str] = []
+            audit_scrobbles.cmd_pending(db, output_fn=pending_out.append, now_ts=base_ts + 10000)
+            delete_lines = [line for line in pending_out if "| DELETE:" in line]
+            self.assertEqual(len(delete_lines), 3)
+            self.assertIn("request_id=12", delete_lines[0])
+            self.assertIn("request_id=11", delete_lines[1])
+            self.assertIn("request_id=10", delete_lines[2])
 
 
 if __name__ == "__main__":

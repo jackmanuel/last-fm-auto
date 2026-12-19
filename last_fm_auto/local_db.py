@@ -1133,9 +1133,9 @@ class LocalTrackDB:
     def get_unreviewed_scrobbles(
         self,
         limit: int = 100,
-        oldest_first: bool = True,
+        oldest_first: bool = False,
     ) -> List[Dict[str, Any]]:
-        """Returns scrobble_history rows that do not yet have an entry in scrobble_audits."""
+        """Returns scrobble_history rows that do not yet have an entry in scrobble_audits, newest first by default."""
         order = "ASC" if oldest_first else "DESC"
         with self._connect() as conn:
             rows = conn.execute(
@@ -1144,7 +1144,7 @@ class LocalTrackDB:
                 FROM scrobble_history h
                 LEFT JOIN scrobble_audits a ON a.request_id = h.request_id
                 WHERE a.request_id IS NULL
-                ORDER BY h.request_id {order}
+                ORDER BY COALESCE(h.scrobble_ts, 0) {order}, h.request_id {order}
                 LIMIT ?
                 """,
                 (int(limit),),
@@ -1253,7 +1253,7 @@ class LocalTrackDB:
     def get_pending_audits(self) -> List[Dict[str, Any]]:
         """
         Returns corrected audits that still have pending Last.fm remediation
-        or have not yet been synced to query_cache.
+        or have not yet been synced to query_cache, sorted newest first to match Last.fm.
         """
         with self._connect() as conn:
             rows = conn.execute(
@@ -1276,7 +1276,7 @@ class LocalTrackDB:
                 JOIN scrobble_history h ON h.request_id = a.request_id
                 WHERE a.audit_status = 'corrected'
                   AND (a.lastfm_status = 'pending' OR a.cache_updated = 0)
-                ORDER BY h.request_id ASC
+                ORDER BY COALESCE(h.scrobble_ts, 0) DESC, h.request_id DESC
                 """
             ).fetchall()
             return [dict(r) for r in rows]

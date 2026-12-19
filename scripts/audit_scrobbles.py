@@ -17,7 +17,7 @@ from __future__ import annotations
 import argparse
 import sqlite3
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timezone, tzinfo
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -56,15 +56,53 @@ def is_scrobble_too_old(scrobble_ts: Optional[int], now_ts: Optional[int] = None
     return (current - int(scrobble_ts)) > LASTFM_MAX_AGE_SECONDS
 
 
-def format_timestamp(scrobble_ts: Optional[int], now_ts: Optional[int] = None) -> str:
-    """Formats a UTC unix timestamp with relative age in days."""
+def format_lastfm_time(
+    dt: datetime,
+    now_ts: Optional[int] = None,
+) -> str:
+    """
+    Formats a timezone-aware datetime to match Last.fm's scrobble history display:
+      - < 60 seconds:      ``just now``
+      - 1–59 minutes:      ``1 minute ago`` / ``N minutes ago``
+      - 1–23 hours:        ``1 hour ago`` / ``N hours ago``
+      - >= 24 hours:       ``18 Dec 2:45pm`` (in the datetime's timezone)
+    """
+    current = int(datetime.now(timezone.utc).timestamp()) if now_ts is None else int(now_ts)
+    age_seconds = max(0, current - int(dt.timestamp()))
+
+    if age_seconds < 60:
+        return "just now"
+    if age_seconds < 3600:
+        minutes = age_seconds // 60
+        unit = "minute" if minutes == 1 else "minutes"
+        return f"{minutes} {unit} ago"
+    if age_seconds < 86400:
+        hours = age_seconds // 3600
+        unit = "hour" if hours == 1 else "hours"
+        return f"{hours} {unit} ago"
+
+    hour_12 = dt.hour % 12 or 12
+    ampm = "am" if dt.hour < 12 else "pm"
+    return f"{dt.day} {dt.strftime('%b')} {hour_12}:{dt.minute:02d}{ampm}"
+
+
+def format_timestamp(
+    scrobble_ts: Optional[int],
+    now_ts: Optional[int] = None,
+    tz: Optional[tzinfo] = None,
+) -> str:
+    """Formats a unix timestamp in system local time with Last.fm-style display."""
     if scrobble_ts is None:
         return "(unknown timestamp)"
-    dt = datetime.fromtimestamp(int(scrobble_ts), tz=timezone.utc)
+    if tz is not None:
+        local_dt = datetime.fromtimestamp(int(scrobble_ts), tz=tz)
+    else:
+        local_dt = datetime.fromtimestamp(int(scrobble_ts)).astimezone()
     current = int(datetime.now(timezone.utc).timestamp()) if now_ts is None else int(now_ts)
-    age_days = max(0.0, (current - int(scrobble_ts)) / 86400.0)
+    tz_label = local_dt.tzname() or local_dt.strftime("%z")
+    lastfm_label = format_lastfm_time(local_dt, now_ts=current)
     old_tag = " [>14d - TOO OLD FOR LAST.FM]" if is_scrobble_too_old(scrobble_ts, current) else ""
-    return f"{dt.strftime('%Y-%m-%d %H:%M:%S UTC')} ({age_days:.1f}d ago){old_tag}"
+    return f"{local_dt.strftime('%Y-%m-%d %H:%M:%S')} {tz_label} ({lastfm_label}){old_tag}"
 
 
 def fetch_music_log_context(
@@ -416,8 +454,8 @@ def review_single_row(
 def cmd_review(
     db: LocalTrackDB,
     limit: int,
-    newest_first: bool,
-    music_log_path: Optional[str],
+    newest_first: bool = True,
+    music_log_path: Optional[str] = None,
     input_fn: Callable[[str], str] = input,
     output_fn: Callable[[str], None] = print,
 ) -> None:
@@ -944,7 +982,17 @@ def main() -> None:
 
     p_rev = sub.add_parser("review", help="Interactively review unreviewed scrobbles (local only).")
     p_rev.add_argument("--limit", type=int, default=50, help="Max unreviewed scrobbles to show (default: 50).")
-    p_rev.add_argument("--newest-first", action="store_true", help="Review newest scrobbles first.")
+    order_group = p_rev.add_mutually_exclusive_group()
+    order_group.add_argument(
+        "--newest-first",
+        action="store_true",
+        help="Review newest scrobbles first (default).",
+    )
+    order_group.add_argument(
+        "--oldest-first",
+        action="store_true",
+        help="Review oldest scrobbles first.",
+    )
 
     p_rc = sub.add_parser(
         "review-cache",
@@ -994,7 +1042,12 @@ def main() -> None:
     db = LocalTrackDB(args.db)
 
     if args.command == "review":
-        cmd_review(db, limit=args.limit, newest_first=args.newest_first, music_log_path=args.music_log)
+        cmd_review(
+            db,
+            limit=args.limit,
+            newest_first=not args.oldest_first,
+            music_log_path=args.music_log,
+        )
     elif args.command == "review-cache":
         cmd_review_cache(
             db,

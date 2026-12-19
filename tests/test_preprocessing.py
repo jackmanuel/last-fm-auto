@@ -18,6 +18,18 @@ class SplitArtistTrackTests(unittest.TestCase):
             "Nelly Furtado - Promiscuous ft. Timbaland",
         )
 
+    def test_strips_fullwidth_cjk_bracketed_junk(self):
+        cases = [
+            ("Lily Chou-Chou - グライド（Music Video）", "Lily Chou-Chou - グライド"),
+            ("Artist - Track【Official Music Video】", "Artist - Track"),
+            ("Artist - Track［Lyrics］", "Artist - Track"),
+            ("Artist - Track「Official Audio」", "Artist - Track"),
+            ("Artist - Track『Visualizer』", "Artist - Track"),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(preprocessing.clean_youtube_title(raw), expected)
+
     def test_splits_youtube_title_with_en_dash_separator(self):
         cleaned_title = preprocessing.clean_youtube_title(
             "boygenius \u2013 Not Strong Enough (official music video)"

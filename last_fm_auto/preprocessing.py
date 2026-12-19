@@ -106,8 +106,12 @@ def clean_youtube_title(title: str) -> str:
         '4k remastered', '8k remastered', '1080p remastered', 'remastered'
     ]
     
-    # Remove patterns in brackets or parentheses
-    pattern_string = r'\s*[\[(](' + '|'.join(junk_patterns) + r')[\])]\s*'
+    # Remove patterns in brackets or parentheses (including full-width CJK brackets)
+    pattern_string = (
+        r'\s*[\[(\uFF08\uFF3B\u3010\u300C\u300E]\s*('
+        + '|'.join(junk_patterns)
+        + r')\s*[\])\uFF09\uFF3D\u3011\u300D\u300F]\s*'
+    )
     cleaned_title = re.sub(pattern_string, ' ', title, flags=re.IGNORECASE)
     cleaned_title = re.sub(r'\s+', ' ', cleaned_title)
     

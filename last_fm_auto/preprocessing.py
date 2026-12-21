@@ -102,7 +102,7 @@ def clean_youtube_title(title: str) -> str:
     junk_patterns = [
         'official music video', 'official video', 'official hd video', 'official live video', 'music video',
         'official audio', 'official', 'lyric video', 'official lyric video','lyrics', 'audio',
-        'visualizer', 'official visualizer', 'hd', '4k', '1080p', '720p', 'live',
+        'visualizer', 'official visualizer', 'hd', 'hq', '4k', '1080p', '720p', 'live',
         '4k remastered', '8k remastered', '1080p remastered', 'remastered'
     ]
     

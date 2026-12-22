@@ -55,6 +55,7 @@ logs/
 evaluation/data/*.txt
 
 # --- Local Notes ---
+AGENTS.md
 notes.md
 commit.txt
 pipeline_flowchart.png

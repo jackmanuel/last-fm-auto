@@ -405,17 +405,17 @@ def review_single_row(
                 exp_artist, exp_track, exp_album, missing = prompt_correction_track(
                     db, input_fn=input_fn, output_fn=output_fn
                 )
-                cache_only = (
-                    input_fn("  Cache-only override (skip Last.fm remediation)? [y/N]: ")
+                include_lastfm = (
+                    input_fn("  Include Last.fm remediation? [Y/n]: ")
                     .strip()
                     .lower()
-                    in ("y", "yes")
+                    not in ("n", "no")
                 )
                 notes = input_fn("  Notes (optional): ").strip()
                 lastfm_status = (
-                    "not_needed"
-                    if cache_only
-                    else compute_initial_lastfm_status(row, exp_artist, exp_track, now_ts=now_ts)
+                    compute_initial_lastfm_status(row, exp_artist, exp_track, now_ts=now_ts)
+                    if include_lastfm
+                    else "not_needed"
                 )
                 db.upsert_scrobble_audit(
                     request_id=row["request_id"],

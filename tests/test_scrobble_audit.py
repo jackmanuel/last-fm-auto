@@ -576,7 +576,7 @@ class ScrobbleHistoryAndAuditTests(unittest.TestCase):
                     "Professional Griefers",  # expected track
                     "",                 # expected album
                     "y",                # confirm missing from DB
-                    "y",                # cache-only (skip Last.fm)
+                    "n",                # do not include Last.fm remediation (cache-only)
                     "yt-dlp picked deadmau5",
                 ]),
                 output_fn=out2.append,
@@ -624,6 +624,27 @@ class ScrobbleHistoryAndAuditTests(unittest.TestCase):
             joined = "\n".join(stats_out)
             self.assertIn("Overall Accuracy: 1/1 (100.0%) [2 excluded]", joined)
             self.assertIn("Excluded Reasons: bad_query=1, yt_mismatch=1", joined)
+
+            # Re-editing #102 and accepting default [Y/n] includes Last.fm remediation
+            res2_edit = audit_scrobbles.review_single_row(
+                db,
+                db.get_scrobble_history(102),
+                input_fn=_inputs([
+                    "e",
+                    "1",                # yt_mismatch
+                    "y",                # also queue correction
+                    "deadmau5",         # expected artist
+                    "Professional Griefers",  # expected track
+                    "",                 # expected album
+                    "y",                # confirm missing from DB
+                    "",                 # default [Y/n] -> include Last.fm remediation
+                    "",
+                ]),
+                output_fn=out2.append,
+                now_ts=now_ts,
+            )
+            self.assertEqual(res2_edit, "excluded")
+            self.assertEqual(db.get_scrobble_audit(102)["lastfm_status"], "pending")
 
     def test_format_timestamp_matches_lastfm_format_and_local_timezone(self):
         pct = timezone(timedelta(hours=-7), name="PCT")

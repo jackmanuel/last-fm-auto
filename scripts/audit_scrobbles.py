@@ -762,6 +762,7 @@ def apply_pending_audits(
       - Optionally adds ``missing_from_db`` tracks to ``tracks``
       - Submits eligible (<14 days) replacement scrobbles to Last.fm
       - Marks expired (>14 days) replacement scrobbles as ``too_old``
+      - Marks deletion-only scrobbles as ``applied`` (confirmed via apply prompt)
     """
     rows = cmd_pending(db, output_fn=output_fn, now_ts=now_ts)
     summary = {
@@ -770,7 +771,7 @@ def apply_pending_audits(
         "scrobbled": 0,
         "scrobble_failed": 0,
         "marked_too_old": 0,
-        "awaiting_browser_delete": 0,
+        "marked_deleted": 0,
     }
     if not rows:
         return summary
@@ -861,9 +862,12 @@ def apply_pending_audits(
                         summary["scrobbled"] += 1
                     else:
                         summary["scrobble_failed"] += 1
-            else:
-                # Deletion-only: cannot delete via Last.fm API
-                summary["awaiting_browser_delete"] += 1
+            elif not skip_lastfm:
+                # Deletion-only: listed under manual browser deletions above before
+                # confirmation, so confirming apply marks it as applied.
+                new_lastfm_status = "applied"
+                applied_at = now_iso
+                summary["marked_deleted"] += 1
 
         db.update_audit_remediation(
             request_id=req_id,
@@ -881,11 +885,8 @@ def apply_pending_audits(
         output_fn(f"  Last.fm submissions failed:    {summary['scrobble_failed']}")
     if summary["marked_too_old"]:
         output_fn(f"  Marked too_old (>14 days):     {summary['marked_too_old']}")
-    if summary["awaiting_browser_delete"]:
-        output_fn(
-            f"  Awaiting browser deletion:     {summary['awaiting_browser_delete']} "
-            "(run `mark-deleted <request_id>` after deleting on Last.fm)"
-        )
+    if summary["marked_deleted"]:
+        output_fn(f"  Manual deletions marked done:  {summary['marked_deleted']}")
     return summary
 
 

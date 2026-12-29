@@ -781,6 +781,66 @@ class ScrobbleHistoryAndAuditTests(unittest.TestCase):
             self.assertIn("request_id=11", delete_lines[1])
             self.assertIn("request_id=10", delete_lines[2])
 
+    def test_apply_marks_deletion_only_audits_applied(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db = LocalTrackDB(Path(tmpdir) / "local_tracks.db")
+            now_ts = int(datetime.now(timezone.utc).timestamp())
+
+            for req_id, vid in ((101, "vid00000101"), (102, "vid00000102")):
+                db.record_scrobble_history(
+                    request_id=req_id,
+                    query=f"karaoke query {req_id}",
+                    resolved_title=f"Karaoke Track {req_id}",
+                    channel_name="KaraokeChannel",
+                    resolved_url=f"https://www.youtube.com/watch?v={vid}",
+                    cache_key=f"yt:{vid}",
+                    track="Wrong Song",
+                    artist="Wrong Artist",
+                    album="Wrong Album",
+                    match_source="local",
+                    scrobble_status="scrobbled",
+                    scrobble_ts=now_ts - 600,
+                )
+                db.upsert_scrobble_audit(
+                    request_id=req_id,
+                    audit_status="corrected",
+                    expected_artist=None,
+                    expected_track=None,
+                    lastfm_status="pending",
+                    cache_updated=False,
+                )
+
+            # With skip_lastfm=True, query_cache updates but lastfm_status stays pending
+            summary_skip = audit_scrobbles.apply_pending_audits(
+                db,
+                skip_lastfm=True,
+                assume_yes=True,
+                output_fn=lambda _: None,
+                now_ts=now_ts,
+            )
+            self.assertEqual(summary_skip["cache_updated"], 2)
+            self.assertEqual(summary_skip["marked_deleted"], 0)
+            self.assertEqual(db.get_scrobble_audit(101)["lastfm_status"], "pending")
+            self.assertEqual(db.get_scrobble_audit(102)["lastfm_status"], "pending")
+
+            # Normal apply marks deletion-only rows as applied without requiring mark-deleted
+            output_lines: list[str] = []
+            summary = audit_scrobbles.apply_pending_audits(
+                db,
+                assume_yes=True,
+                output_fn=output_lines.append,
+                now_ts=now_ts,
+            )
+            self.assertEqual(summary["marked_deleted"], 2)
+            self.assertEqual(db.get_scrobble_audit(101)["lastfm_status"], "applied")
+            self.assertEqual(db.get_scrobble_audit(102)["lastfm_status"], "applied")
+            self.assertIsNotNone(db.get_scrobble_audit(101)["applied_at"])
+            self.assertEqual(db.get_pending_audits(), [])
+
+            hit, cached = db.get_cached_match("https://www.youtube.com/watch?v=vid00000101")
+            self.assertTrue(hit)
+            self.assertIsNone(cached)
+
 
 if __name__ == "__main__":
     unittest.main()
